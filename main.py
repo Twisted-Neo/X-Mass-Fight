@@ -1,23 +1,31 @@
 """Entry point for X-Mass-Fight: Holiday Brawl."""
 
+import  sys
 import arcade
 
 from config import WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH
+from network import P2PNode
 from settings import SETTINGS
-from views import TitleView
+from views import LobbyView, TitleView
 
 
 class XMassFightWindow(arcade.Window):
-    def __init__(self):
+    def __init__(self, net_node: P2PNode | None = None):
         init_w, init_h = SETTINGS.resolution
         super().__init__(
             init_w, init_h, WINDOW_TITLE,
             resizable=False, vsync=True,
             fullscreen=(SETTINGS.display_mode == "fullscreen"),
         )
+        self.net = net_node
         self.viewport_rect = arcade.LBWH(0, 0, self.width, self.height)
         SETTINGS.apply_display(self)
         self.on_resize(self.width, self.height)
+
+    def on_close(self):
+        if self.net is not None:
+            self.net.stop()
+        super().on_close()
 
     def sync_default_camera(self):
         """Locks default_camera to 1920x1080 logical coordinates centered in the active viewport."""
@@ -58,8 +66,20 @@ class XMassFightWindow(arcade.Window):
 
 
 def main():
-    window = XMassFightWindow()
-    window.show_view(TitleView())
+
+    net_node = None
+    if len(sys.argv) >= 3:
+        mode = sys.argv[1].lower()
+        local_port = int(sys.argv[2])
+        if mode == "host":
+            net_node = P2PNode(local_port=local_port, is_host=True, max_players=2)
+        elif mode == "join" and len(sys.argv) >= 5:
+            host_ip = sys.argv[3]
+            host_port = int(sys.argv[4])
+            net_node = P2PNode(local_port=local_port, is_host=False, host_addr=(host_ip, host_port))
+
+    window = XMassFightWindow(net_node=net_node)
+    window.show_view(LobbyView() if net_node is not None else TitleView())
     arcade.run()
 
 

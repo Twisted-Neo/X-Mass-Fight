@@ -7,9 +7,10 @@ import arcade
 import config
 from config import (
     COLOR_GOLD, COLOR_HUD_BG, COLOR_HUD_BORDER, COLOR_HUD_P1, COLOR_HUD_P2,
-    COLOR_TEXT, COLOR_TEXT_DIM, HEART_CHAR, SHIELD_MAX_HEALTH,
+    COLOR_TEXT, COLOR_TEXT_DIM, HEART_CHAR, PLAYER_COLORS, SHIELD_MAX_HEALTH,
     SIDE_BLAST_ZONE, TOP_BLAST_ZONE, WINDOW_HEIGHT, WINDOW_WIDTH,
 )
+
 from settings import SETTINGS, key_name
 
 
@@ -207,12 +208,11 @@ class _PlayerCard:
 
 
 class MatchHUD:
-    def __init__(self):
-        self.p1_card = _PlayerCard("PLAYER 1", COLOR_HUD_P1, left=True)
-        self.p2_card = _PlayerCard("PLAYER 2", COLOR_HUD_P2, left=False)
-        self.p1_offscreen = _OffscreenIndicator("P1", COLOR_HUD_P1)
-        self.p2_offscreen = _OffscreenIndicator("P2", COLOR_HUD_P2)
+    def __init__(self, num_players: int = 2):
+        self.cards: list[_PlayerCard] = []
+        self.offscreen_indicators: list[_OffscreenIndicator] = []
         self.hovered_action: str | None = None
+        self.configure_players(num_players)
 
         bar_y = WINDOW_HEIGHT - 34
         self.legend_p1 = arcade.Text("", 45, bar_y - 5, COLOR_TEXT, 12)
@@ -279,6 +279,22 @@ class MatchHUD:
             lbl = arcade.Text(label, WINDOW_WIDTH * 0.5, by, COLOR_TEXT, 20, anchor_x="center", anchor_y="center", bold=True)
             self.over_buttons.append((act_id, box, lbl))
 
+    def configure_players(self, num_players: int):
+        count = max(2, min(4, num_players))
+        self.cards = []
+        self.offscreen_indicators = []
+        card_w = 420 if count <= 2 else 390
+        margin = 25.0
+        usable_w = WINDOW_WIDTH - margin * 2 - card_w
+        for i in range(count):
+            accent = PLAYER_COLORS[i]
+            is_left = (i % 2 == 0)
+            card = _PlayerCard(f"PLAYER {i + 1}", accent, left=is_left)
+            card.pw = card_w
+            card.base_cx = margin + card_w * 0.5 + (usable_w * (i / max(1, count - 1)))
+            self.cards.append(card)
+            self.offscreen_indicators.append(_OffscreenIndicator(f"P{i + 1}", accent))
+
     def get_overlay_action_at(self, vx: float, vy: float, is_paused: bool, game_state: str) -> str | None:
         """Returns the button action ID under (vx, vy) when Pause or Game Over is active."""
         buttons = self.pause_buttons if is_paused else (self.over_buttons if game_state == "OVER" else ())
@@ -320,15 +336,18 @@ class MatchHUD:
             lbl.draw()
 
     def draw(
-        self, p1, p2, game_state: str, intro_timer: int, is_paused: bool,
+self, fighters: list, game_state: str, intro_timer: int, is_paused: bool,
         over_title: str, over_sub: str, match_time: float, cam_bounds: tuple,
     ):
-        if game_state == "PLAYING":
-            self.p1_offscreen.draw(p1, cam_bounds)
-            self.p2_offscreen.draw(p2, cam_bounds)
+        if len(self.cards) != len(fighters):
+            self.configure_players(len(fighters))
 
-        self.p1_card.draw(p1)
-        self.p2_card.draw(p2)
+        if game_state == "PLAYING":
+            for f, ind in zip(fighters, self.offscreen_indicators):
+                ind.draw(f, cam_bounds)
+
+        for f, card in zip(fighters, self.cards):
+            card.draw(f)
 
         bar_y = WINDOW_HEIGHT - 34
         arcade.draw_rect_filled(arcade.XYWH(WINDOW_WIDTH * 0.5, bar_y, WINDOW_WIDTH - 60, 44), (10, 12, 22, 195))
@@ -362,10 +381,11 @@ class MatchHUD:
                 self.over_title.text = over_title
             if self.over_sub.text != over_sub:
                 self.over_sub.text = over_sub
-            stats_str = (
-                f"P1 — KOs: {p1.kos_scored}  |  Damage Dealt: {int(p1.damage_dealt_total)}%  |  Peak Launch: {p1.peak_launch_speed:.1f}\n"
-                f"P2 — KOs: {p2.kos_scored}  |  Damage Dealt: {int(p2.damage_dealt_total)}%  |  Peak Launch: {p2.peak_launch_speed:.1f}"
-            )
+            stats_lines = [
+                f"P{i + 1} — KOs: {f.kos_scored}  |  Damage Dealt: {int(f.damage_dealt_total)}%  |  Peak Launch: {f.peak_launch_speed:.1f}"
+                for i, f in enumerate(fighters)
+            ]
+            stats_str = "\n".join(stats_lines)
             if self.over_stats.text != stats_str:
                 self.over_stats.text = stats_str
             self.over_title.draw()

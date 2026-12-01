@@ -21,7 +21,7 @@ from config import (
     KNOCKBACK_DAMAGE_SCALE, KO_RESPAWN_DELAY_FRAMES, LAUNCH_SPEED_THRESHOLD,
     MAX_CHARGE_FRAMES, MAX_FRAME_TIME, MAX_STEPS_PER_FRAME, PHYSICS_STEP,
     SIDE_BLAST_ZONE, SIDE_COMBO_KB_MULT, TOP_BLAST_ZONE,
-    WINDOW_HEIGHT, WINDOW_WIDTH,
+    WINDOW_HEIGHT, WINDOW_WIDTH, PLAYER_COLORS
 )
 from effects import EffectSystem
 from fighter import Fighter
@@ -1373,18 +1373,110 @@ class ControlsView(arcade.View):
         if _in_box(vx, vy, self.back_btn_box):
             self.window.show_view(TitleView())
 
+class LobbyView(arcade.View):
+    def __init__(self):
+        super().__init__()
+        self.stage = HolidayStage(include_platforms=False, snow_count=100)
+        self.join_timer = 0.0
+
+        self.title_lbl = arcade.Text(
+            "MULTIPLAYER LOBBY", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.72, COLOR_GOLD,
+            font_size=56, anchor_x="center", bold=True,
+        )
+        self.count_lbl = arcade.Text(
+            "", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.54, COLOR_TEXT,
+            font_size=34, anchor_x="center", bold=True,
+        )
+        self.status_lbl = arcade.Text(
+            "", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.44, COLOR_TEXT_DIM,
+            font_size=22, anchor_x="center",
+        )
+        self.hint_lbl = arcade.Text(
+            "", WINDOW_WIDTH * 0.5, 65, COLOR_TEXT_DIM,
+            font_size=18, anchor_x="center",
+        )
+
+    def on_update(self, delta_time: float):
+        dt = min(delta_time, MAX_FRAME_TIME)
+        self.stage.update(dt)
+        net = getattr(self.window, "net", None)
+        if net is None:
+            return
+
+        if not net.is_host and net.player_slot is None:
+            self.join_timer += dt
+            if self.join_timer >= 0.25:
+                self.join_timer = 0.0
+                net.send_join_request()
+
+        if not net.is_host and net.match_started:
+            self.window.show_view(FightView(num_players=net.max_players))
+            return
+
+        if net.is_host:
+            self.count_lbl.text = f"MAX PLAYERS:  <  {net.max_players}  >"
+            self.status_lbl.text = f"Players Connected: {net.connected_count} / {net.max_players}"
+            self.hint_lbl.text = (
+                "LEFT/RIGHT: Change Max Players (2-4)   |   ENTER: START MATCH!"
+                if net.is_lobby_full
+                else "LEFT/RIGHT: Change Max Players (2-4)   |   Waiting for players..."
+            )
+        else:
+            slot_txt = f"Assigned Slot: P{net.player_slot}" if net.player_slot else "Connecting to Host..."
+            self.count_lbl.text = slot_txt
+            self.status_lbl.text = f"Lobby Size: {net.max_players} Players"
+            self.hint_lbl.text = "Waiting for Host to start match..."
+
+    def on_draw(self):
+        self.clear()
+        _draw_stage_with_optional_bloom(self.window, self.stage)
+        self.title_lbl.draw()
+        self.count_lbl.draw()
+        self.status_lbl.draw()
+        self.hint_lbl.draw()
+
+    def on_key_press(self, key: int, modifiers: int):
+        net = getattr(self.window, "net", None)
+        if key == arcade.key.ESCAPE:
+            self.window.show_view(TitleView())
+            return
+
+        if net is not None and net.is_host:
+            if key in (arcade.key.LEFT, arcade.key.A):
+                net.set_max_players(net.max_players - 1)
+            elif key in (arcade.key.RIGHT, arcade.key.D):
+                net.set_max_players(net.max_players + 1)
+            elif key in (arcade.key.ENTER, arcade.key.SPACE) and net.is_lobby_full:
+                net.send_start_match()
+                self.window.show_view(FightView(num_players=net.max_players))
+
 
 class FightView(arcade.View):
-    def __init__(self, p1_char_id: str = "Xteve", p2_char_id: str = "Xanta"):
+    def __init__(self, p1_char_id: str = "Xteve", p2_char_id: str = "Xanta", num_players: int = 2):
         super().__init__()
-        self.p1_char_id = p1_char_id
-        self.p2_char_id = p2_char_id
+        self.num_players = max(2, min(4, num_players))
+        roster_ids = [c.char_id for c in CHARACTER_ROSTER]
+        default_ids = [p1_char_id, p2_char_id, roster_ids[2 % len(roster_ids)], roster_ids[0]]
+        self.char_ids = default_ids[:self.num_players]
+
+        self.stage = HolidayStage(include_platforms=True, snow_count=120)
+        self.effects = EffectSystem()
         self.world_camera = arcade.Camera2D()
         self.gui_camera = arcade.Camera2D()
-        self.hud = MatchHUD()
-        self.p1_tag = arcade.Text("P1", 0, 0, COLOR_HUD_P1, 13, anchor_x="center", bold=True)
-        self.p2_tag = arcade.Text("P2", 0, 0, COLOR_HUD_P2, 13, anchor_x="center", bold=True)
+        self.hud = MatchHUD(num_players=self.num_players)
+        self.player_tags = [
+            arcade.Text(f"P{i + 1}", 0, 0, PLAYER_COLORS[i], 14, anchor_x="center", bold=True)
+            for i in range(self.num_players)
+        ]
         self.setup()
+
+    @property
+    def p1(self) -> Fighter:
+        return self.fighters[0]
+
+    @property
+    def p2(self) -> Fighter:
+        return self.fighters[1]
 
     def _sync_camera_viewports(self, virtual_capture: bool = False):
         if self.window is None:
@@ -1406,7 +1498,7 @@ class FightView(arcade.View):
         self.world_camera.projection = proj
 
     def _clear_fighter_inputs(self):
-        for f in (self.p1, self.p2):
+        for f in self.fighters:
             f.move_left = False
             f.move_right = False
             f.up_held = False
@@ -1418,6 +1510,48 @@ class FightView(arcade.View):
             f.charge_held = False
             f.shield_held = False
 
+    def _pack_fighter_inputs(self, f: Fighter) -> dict:
+        return {
+            "ml": f.move_left,
+            "mr": f.move_right,
+            "up": f.up_held,
+            "cr": f.crouching,
+            "jp": f.jump_pressed,
+            "jh": f.jump_held,
+            "ap": f.attack_pressed,
+            "cp": f.charge_pressed,
+            "ch": f.charge_held,
+            "sh": f.shield_held,
+        }
+
+    def _apply_remote_inputs(self, f: Fighter, inp: dict):
+        if not inp:
+            return
+        f.move_left = bool(inp.get("ml", False))
+        f.move_right = bool(inp.get("mr", False))
+        f.up_held = bool(inp.get("up", False))
+        f.crouching = bool(inp.get("cr", False))
+        if inp.get("jp"):
+            f.jump_pressed = True
+        f.jump_held = bool(inp.get("jh", False))
+        if inp.get("ap"):
+            f.attack_pressed = True
+        if inp.get("cp"):
+            f.charge_pressed = True
+        f.charge_held = bool(inp.get("ch", False))
+        prev_shield = f.shield_held
+        f.shield_held = bool(inp.get("sh", False))
+        if f.shield_held and not prev_shield:
+            f.trigger_tech_window()
+
+    def _apply_host_sync(self, sync_map: dict):
+        for slot_str, vals in sync_map.items():
+            idx = int(slot_str) - 1
+            if 0 <= idx < len(self.fighters) and len(vals) >= 7:
+                f = self.fighters[idx]
+                f.hurt_center_x, f.hurt_center_y, f.change_x, f.change_y, f.damage, f.stocks, f.facing_right = vals
+                f._sync_sprite_to_hurtbox()
+
     def on_show_view(self):
         self._sync_camera_viewports()
         self.hud.refresh_control_labels()
@@ -1426,30 +1560,30 @@ class FightView(arcade.View):
         self._sync_camera_viewports()
 
     def setup(self):
-        self._sync_camera_viewports()
-        self.hud.refresh_control_labels()
-        self.hud.hovered_action = None
-        self.stage = HolidayStage(include_platforms=True, snow_count=120)
-        self.effects = EffectSystem()
+        self.spawn_ratios = {
+            2: (0.30, 0.70),
+            3: (0.25, 0.50, 0.75),
+            4: (0.22, 0.40, 0.60, 0.78),
+        }[self.num_players]
 
-        is_mirror = self.p1_char_id == self.p2_char_id
-        p1_tint = COLOR_HUD_P1 if is_mirror else (255, 255, 255, 255)
-        p2_tint = COLOR_HUD_P2 if is_mirror else (255, 255, 255, 255)
-
-        self.p1 = Fighter(
-            WINDOW_WIDTH * 0.30, 450, "Player 1", COLOR_HUD_P1,
-            facing=1, char_id=self.p1_char_id, sprite_tint=p1_tint,
-        )
-        self.p2 = Fighter(
-            WINDOW_WIDTH * 0.70, 450, "Player 2", COLOR_HUD_P2,
-            facing=-1, char_id=self.p2_char_id, sprite_tint=p2_tint,
-        )
-
+        self.fighters: list[Fighter] = []
         self.fighter_sprites = arcade.SpriteList()
-        self.fighter_sprites.append(self.p1)
-        self.fighter_sprites.append(self.p2)
+        char_counts: dict[str, int] = {}
 
-        for f in (self.p1, self.p2):
+        for i in range(self.num_players):
+            cid = self.char_ids[i]
+            char_counts[cid] = char_counts.get(cid, 0) + 1
+            tint = PLAYER_COLORS[i] if char_counts[cid] > 1 else (255, 255, 255, 255)
+            facing = 1 if self.spawn_ratios[i] <= 0.5 else -1
+            f = Fighter(
+                WINDOW_WIDTH * self.spawn_ratios[i], 450, f"Player {i + 1}",
+                PLAYER_COLORS[i], facing=facing, char_id=cid, sprite_tint=tint,
+            )
+            f.last_hit_by = None
+            self.fighters.append(f)
+            self.fighter_sprites.append(f)
+
+        for f in self.fighters:
             for dir_dict in f.vfx.values():
                 for frames in dir_dict.values():
                     for tex in frames:
@@ -1465,6 +1599,7 @@ class FightView(arcade.View):
         self.screen_shake = 0.0
         self.hitstop_timer = 0
         self.impact_freeze_timer = 0
+
         self.impact_point = (WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.5)
         self.impact_accent = (255, 80, 90)
         self.ko_flash_timer = 0
@@ -1479,8 +1614,8 @@ class FightView(arcade.View):
 
     def _open_char_select(self):
         ids = [c.char_id for c in CHARACTER_ROSTER]
-        i1 = ids.index(self.p1_char_id) if self.p1_char_id in ids else 0
-        i2 = ids.index(self.p2_char_id) if self.p2_char_id in ids else 1
+        i1 = ids.index(self.char_ids[0]) if self.char_ids[0] in ids else 0
+        i2 = ids.index(self.char_ids[1]) if self.char_ids[1] in ids else 1
         self.window.show_view(CharacterSelectView(p1_index=i1, p2_index=i2))
 
     def _execute_overlay_action(self, action: str):
@@ -1500,19 +1635,19 @@ class FightView(arcade.View):
 
     def _update_active_camera(self, dt: float):
         def _tracked_point(f: Fighter) -> tuple[float, float]:
-            # Clamp tracked target to the play-area edges so off-stage launches stop pulling the camera
             tx = max(PLAY_AREA_MIN_X, min(PLAY_AREA_MAX_X, f.hurt_center_x + f.change_x * 3.5))
             ty = max(PLAY_AREA_MIN_Y, min(PLAY_AREA_MAX_Y, f.hurt_center_y + f.change_y * 2.5))
             return tx, ty
 
-        active_fighters = [f for f in (self.p1, self.p2) if not f.is_ko_waiting]
-        if len(active_fighters) == 2:
-            x1, y1 = _tracked_point(active_fighters[0])
-            x2, y2 = _tracked_point(active_fighters[1])
-            mid_x = (x1 + x2) * 0.5
-            mid_y = (y1 + y2) * 0.5 + CAMERA_Y_BIAS
-            span_x = abs(x1 - x2) + CAMERA_PADDING_X
-            span_y = abs(y1 - y2) + CAMERA_PADDING_Y
+        active_fighters = [f for f in self.fighters if not f.is_ko_waiting and f.stocks > 0]
+        if len(active_fighters) >= 2:
+            pts = [_tracked_point(f) for f in active_fighters]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            mid_x = (min(xs) + max(xs)) * 0.5
+            mid_y = (min(ys) + max(ys)) * 0.5 + CAMERA_Y_BIAS
+            span_x = (max(xs) - min(xs)) + CAMERA_PADDING_X
+            span_y = (max(ys) - min(ys)) + CAMERA_PADDING_Y
         elif len(active_fighters) == 1:
             x1, y1 = _tracked_point(active_fighters[0])
             mid_x = (x1 + WINDOW_WIDTH * 0.5) * 0.5
@@ -1539,7 +1674,6 @@ class FightView(arcade.View):
         half_w = (WINDOW_WIDTH * 0.5) / self.cam_zoom
         half_h = (WINDOW_HEIGHT * 0.5) / self.cam_zoom
 
-        # Strictly keep camera viewport inside the [0, WINDOW_WIDTH] x [0, WINDOW_HEIGHT] play area
         self.cam_x = max(PLAY_AREA_MIN_X + half_w, min(PLAY_AREA_MAX_X - half_w, self.cam_x))
         self.cam_y = max(PLAY_AREA_MIN_Y + half_h, min(PLAY_AREA_MAX_Y - half_h, self.cam_y))
 
@@ -1583,7 +1717,42 @@ class FightView(arcade.View):
 
         self._check_blast_zones()
 
+    def _sync_network_step(self):
+        net = getattr(self.window, "net", None)
+        if net is None or net.player_slot is None or not (1 <= net.player_slot <= len(self.fighters)):
+            return
+
+        local_f = self.fighters[net.player_slot - 1]
+        sync_data = None
+        if net.is_host:
+            sync_data = {
+                str(i + 1): [f.hurt_center_x, f.hurt_center_y, f.change_x, f.change_y, f.damage, f.stocks, f.facing_right]
+                for i, f in enumerate(self.fighters)
+            }
+        net.send_frame(self._pack_fighter_inputs(local_f), host_sync=sync_data)
+
+        for slot_id, pkt in list(net.slot_packets.items()):
+            if slot_id == net.player_slot or not (1 <= slot_id <= len(self.fighters)):
+                continue
+            self._apply_remote_inputs(self.fighters[slot_id - 1], pkt.get("inputs", {}))
+            if not net.is_host and slot_id == 1 and pkt.get("sync"):
+                self._apply_host_sync(pkt["sync"])
+
+    def _nearest_opponent(self, fighter: Fighter) -> Fighter | None:
+        best = None
+        best_dist = float("inf")
+        for other in self.fighters:
+            if other is fighter or other.is_ko_waiting or other.stocks <= 0:
+                continue
+            d = math.hypot(other.hurt_center_x - fighter.hurt_center_x, other.hurt_center_y - fighter.hurt_center_y)
+            if d < best_dist:
+                best_dist = d
+                best = other
+        return best
+
     def _fixed_step(self):
+        self._sync_network_step()
+
         if self.ko_flash_timer > 0:
             self.ko_flash_timer -= 1
 
@@ -1595,28 +1764,28 @@ class FightView(arcade.View):
 
         if self.game_state == "GAME_SET":
             if self.game_set_timer % 2 == 0:
-                self.p1.update_physics(self.stage.platforms, opponent=self.p2)
-                self.p2.update_physics(self.stage.platforms, opponent=self.p1)
-                self.p1.update_animation(PHYSICS_STEP)
-                self.p2.update_animation(PHYSICS_STEP)
+                for f in self.fighters:
+                    f.update_physics(self.stage.platforms, opponent=self._nearest_opponent(f))
+                    f.update_animation(PHYSICS_STEP)
             self.game_set_timer -= 1
             if self.game_set_timer <= 0:
                 self.game_state = "OVER"
             return
 
-        for idx, f in enumerate((self.p1, self.p2)):
-            if f.is_ko_waiting:
+        for idx, f in enumerate(self.fighters):
+            if f.is_ko_waiting and f.stocks > 0:
                 f.respawn_timer -= 1
                 if f.respawn_timer <= 0:
-                    spawn_x = WINDOW_WIDTH * (0.30 if idx == 0 else 0.70)
+                    spawn_x = WINDOW_WIDTH * self.spawn_ratios[idx]
                     f.reset_after_ko(spawn_x, 590)
+                    f.last_hit_by = None
                     self.effects.emit_sparkle(f.hurt_center_x, f.hurt_center_y, count=26)
 
         if self.hitstop_timer > 0:
             self.hitstop_timer -= 1
             if self.impact_freeze_timer > 0:
                 self.impact_freeze_timer -= 1
-            for f in (self.p1, self.p2):
+            for f in self.fighters:
                 if f.hit_flash_timer > 0:
                     f.hit_flash_timer -= 1
                     if f.hit_flash_timer == 0:
@@ -1625,11 +1794,11 @@ class FightView(arcade.View):
 
         self.impact_freeze_timer = 0
 
-        self.p1.update_physics(self.stage.platforms, opponent=self.p2)
-        self.p2.update_physics(self.stage.platforms, opponent=self.p1)
+        for f in self.fighters:
+            f.update_physics(self.stage.platforms, opponent=self._nearest_opponent(f))
 
-        for f in (self.p1, self.p2):
-            if f.is_ko_waiting:
+        for f in self.fighters:
+            if f.is_ko_waiting or f.stocks <= 0:
                 continue
             if f.just_landed:
                 self.effects.emit_land(f.hurt_center_x, f.hurt_bottom)
@@ -1645,14 +1814,16 @@ class FightView(arcade.View):
             if f.launch_active and not f.is_grounded and math.hypot(f.change_x, f.change_y) > 10.5:
                 self.effects.emit_launch_trail(f.hurt_center_x, f.hurt_center_y, f.accent_color)
 
-        self.p1.update_animation(PHYSICS_STEP)
-        self.p2.update_animation(PHYSICS_STEP)
+        for f in self.fighters:
+            f.update_animation(PHYSICS_STEP)
 
-        self._resolve_attack(self.p1, self.p2)
-        self._resolve_attack(self.p2, self.p1)
+        for attacker in self.fighters:
+            for defender in self.fighters:
+                if attacker is not defender:
+                    self._resolve_attack(attacker, defender)
 
     def _resolve_attack(self, attacker: Fighter, defender: Fighter):
-        if attacker.is_ko_waiting or defender.is_ko_waiting:
+        if attacker.is_ko_waiting or defender.is_ko_waiting or defender.stocks <= 0:
             return
         if not attacker.attack_hitbox or attacker.attack_has_hit:
             return
@@ -1687,6 +1858,7 @@ class FightView(arcade.View):
         dmg = attacker.get_current_attack_damage()
         kb_mult = attacker.get_weapon_spec().kb_mult
         defender.damage += dmg
+        defender.last_hit_by = attacker
         attacker.damage_dealt_total += dmg
         scale = (1.0 + defender.damage * KNOCKBACK_DAMAGE_SCALE) * kb_mult
         direction = 1 if attacker.facing_right else -1
@@ -1774,7 +1946,7 @@ class FightView(arcade.View):
         attacker.attack_hitbox = None
 
     def _is_in_blast_zone(self, f: Fighter) -> bool:
-        if f.is_ko_waiting:
+        if f.is_ko_waiting or f.stocks <= 0:
             return False
 
         if f.hurt_center_y < -BOTTOM_BLAST_ZONE:
@@ -1800,48 +1972,29 @@ class FightView(arcade.View):
         if self.game_state != "PLAYING" or self.hitstop_timer > 0:
             return
 
-        p1_ko = self._is_in_blast_zone(self.p1)
-        p2_ko = self._is_in_blast_zone(self.p2)
+        for f in self.fighters:
+            if self._is_in_blast_zone(f):
+                f.stocks -= 1
+                if getattr(f, "last_hit_by", None) is not None:
+                    f.last_hit_by.kos_scored += 1
+                    f.last_hit_by = None
+                self.effects.emit_ko(f.hurt_center_x, f.hurt_center_y, f.change_x, f.change_y, f.accent_color)
+                self.screen_shake = 24.0
+                self.ko_flash_timer = 8
+                f._release_ledge(regrab_cooldown=0)
+                f.is_ko_waiting = True
+                f.attack_hitbox = None
+                f.change_x = 0.0
+                f.change_y = 0.0
+                if f.stocks > 0:
+                    f.respawn_timer = KO_RESPAWN_DELAY_FRAMES
 
-        if p1_ko and p2_ko:
-            self.p1.stocks -= 1
-            self.p2.stocks -= 1
-            self.p1.kos_scored += 1
-            self.p2.kos_scored += 1
-            self.effects.emit_ko(self.p1.hurt_center_x, self.p1.hurt_center_y, self.p1.change_x, self.p1.change_y, self.p1.accent_color)
-            self.effects.emit_ko(self.p2.hurt_center_x, self.p2.hurt_center_y, self.p2.change_x, self.p2.change_y, self.p2.accent_color)
-            self.screen_shake = 26.0
-            self.ko_flash_timer = 8
-            if self.p1.stocks <= 0 and self.p2.stocks <= 0:
-                self._trigger_game_set("DRAW", "Double knockout!")
-            elif self.p1.stocks <= 0:
-                self._trigger_game_set(f"PLAYER 2 ({self.p2.spec.display_name}) WINS", "Winter champion crowned.")
-            else:
-                self._trigger_game_set(f"PLAYER 1 ({self.p1.spec.display_name}) WINS", "Winter champion crowned.")
-            return
-
-        if p1_ko:
-            self._handle_single_ko(self.p1, self.p2)
-        elif p2_ko:
-            self._handle_single_ko(self.p2, self.p1)
-
-    def _handle_single_ko(self, victim: Fighter, survivor: Fighter):
-        victim.stocks -= 1
-        survivor.kos_scored += 1
-        self.effects.emit_ko(victim.hurt_center_x, victim.hurt_center_y, victim.change_x, victim.change_y, victim.accent_color)
-        self.screen_shake = 24.0
-        self.ko_flash_timer = 8
-
-        victim._release_ledge(regrab_cooldown=0)
-        victim.is_ko_waiting = True
-        victim.attack_hitbox = None
-        victim.change_x = 0.0
-        victim.change_y = 0.0
-
-        if victim.stocks <= 0:
-            self._trigger_game_set(f"{survivor.player_name.upper()} ({survivor.spec.display_name}) WINS", "Winter champion crowned.")
-        else:
-            victim.respawn_timer = KO_RESPAWN_DELAY_FRAMES
+        alive = [f for f in self.fighters if f.stocks > 0]
+        if len(alive) == 0:
+            self._trigger_game_set("DRAW", "Everyone was eliminated!")
+        elif len(alive) == 1:
+            champ = alive[0]
+            self._trigger_game_set(f"{champ.player_name.upper()} ({champ.spec.display_name}) WINS", "Winter champion crowned.")
 
     def _trigger_game_set(self, title: str, sub: str):
         self.game_over_title = title
@@ -1899,12 +2052,12 @@ class FightView(arcade.View):
 
         with self.world_camera.activate():
             self.stage.draw_foreground()
-            self.stage.draw_fighter_shadows((self.p1, self.p2))
+            self.stage.draw_fighter_shadows(self.fighters)
 
             self._draw_charge_vfx()
 
-            for f in (self.p1, self.p2):
-                if f.is_ko_waiting:
+            for f in self.fighters:
+                if f.is_ko_waiting or f.stocks <= 0:
                     continue
 
                 if f.respawn_invuln_timer > 0:
@@ -1919,9 +2072,10 @@ class FightView(arcade.View):
                     arcade.draw_circle_filled(f.hurt_center_x, f.hurt_center_y, radius, COLOR_SHIELD)
                     arcade.draw_circle_outline(f.hurt_center_x, f.hurt_center_y, radius, COLOR_SHIELD_RIM, 3)
 
-            for f in (self.p1, self.p2):
+            for f in self.fighters:
                 in_view = (
                     not f.is_ko_waiting
+                    and f.stocks > 0
                     and f.right >= cam_left
                     and f.left <= cam_right
                     and f.top >= cam_bottom
@@ -1939,8 +2093,8 @@ class FightView(arcade.View):
             self._draw_player_tags(cam_bounds)
 
             if config.DEBUG_HITBOXES:
-                for f in (self.p1, self.p2):
-                    if f.is_ko_waiting:
+                for f in self.fighters:
+                    if f.is_ko_waiting or f.stocks <= 0:
                         continue
                     arcade.draw_rect_outline(
                         arcade.XYWH(f.hurt_center_x, f.hurt_center_y, FIGHTER_HURTBOX_W, FIGHTER_HURTBOX_H),
@@ -1975,7 +2129,7 @@ class FightView(arcade.View):
                 )
 
             self.hud.draw(
-                self.p1, self.p2,
+                self.fighters,
                 self.game_state, self.intro_timer, self.is_paused,
                 self.game_over_title, self.game_over_sub,
                 self.match_time, cam_bounds,
@@ -1983,8 +2137,8 @@ class FightView(arcade.View):
 
     def _draw_player_tags(self, cam_bounds: tuple[float, float, float, float]):
         cam_left, cam_right, cam_bottom, cam_top = cam_bounds
-        for f, tag in ((self.p1, self.p1_tag), (self.p2, self.p2_tag)):
-            if f.is_ko_waiting:
+        for f, tag in zip(self.fighters, self.player_tags):
+            if f.is_ko_waiting or f.stocks <= 0:
                 continue
             if f.right < cam_left or f.left > cam_right or f.bottom > cam_top or f.top < cam_bottom:
                 continue
@@ -2000,8 +2154,8 @@ class FightView(arcade.View):
             )
 
     def _draw_charge_vfx(self):
-        for f in (self.p1, self.p2):
-            if f.is_ko_waiting or not f.is_charging:
+        for f in self.fighters:
+            if f.is_ko_waiting or f.stocks <= 0 or not f.is_charging:
                 continue
             ratio = f.charge_timer / MAX_CHARGE_FRAMES
             stage = "WHITE" if ratio < 0.35 else ("RED" if ratio < 0.75 else "BLUE")
@@ -2018,8 +2172,8 @@ class FightView(arcade.View):
                 arcade.draw_circle_outline(f.hurt_center_x, f.hurt_center_y, pulse_r, ring_col, border_width=2.5)
 
     def _draw_attack_vfx(self):
-        for f in (self.p1, self.p2):
-            if f.is_ko_waiting or not f.is_attacking:
+        for f in self.fighters:
+            if f.is_ko_waiting or f.stocks <= 0 or not f.is_attacking:
                 continue
             dkey = "RIGHT" if f.facing_right else "LEFT"
             frames = f.vfx[dkey][f.attack_vfx_key]
@@ -2052,6 +2206,46 @@ class FightView(arcade.View):
             if action:
                 self._execute_overlay_action(action)
 
+    def _apply_key_press_to_fighter(self, f: Fighter, key: int, ctrl: dict):
+        if key == ctrl["left"]:
+            f.move_left = True
+        elif key == ctrl["right"]:
+            f.move_right = True
+        elif key == ctrl["up"]:
+            f.up_held = True
+            f.jump_pressed = True
+            f.jump_held = True
+        elif key == ctrl["jump"]:
+            f.jump_pressed = True
+            f.jump_held = True
+        elif key == ctrl["down"]:
+            f.crouching = True
+        elif key == ctrl["attack"]:
+            f.attack_pressed = True
+        elif key == ctrl["heavy"]:
+            f.charge_pressed = True
+            f.charge_held = True
+        elif key == ctrl["shield"]:
+            f.shield_held = True
+            f.trigger_tech_window()
+
+    def _apply_key_release_to_fighter(self, f: Fighter, key: int, ctrl: dict):
+        if key == ctrl["left"]:
+            f.move_left = False
+        elif key == ctrl["right"]:
+            f.move_right = False
+        elif key == ctrl["up"]:
+            f.up_held = False
+            f.jump_held = False
+        elif key == ctrl["jump"]:
+            f.jump_held = False
+        elif key == ctrl["down"]:
+            f.crouching = False
+        elif key == ctrl["heavy"]:
+            f.charge_held = False
+        elif key == ctrl["shield"]:
+            f.shield_held = False
+
     def on_key_press(self, key: int, modifiers: int):
         if key == arcade.key.F1:
             config.DEBUG_HITBOXES = not config.DEBUG_HITBOXES
@@ -2075,89 +2269,21 @@ class FightView(arcade.View):
                 self._execute_overlay_action("main_menu")
             return
 
-        c1 = SETTINGS.p1_controls
-        c2 = SETTINGS.p2_controls
+        net = getattr(self.window, "net", None)
+        if net is not None and net.player_slot is not None and 1 <= net.player_slot <= len(self.fighters):
+            self._apply_key_press_to_fighter(self.fighters[net.player_slot - 1], key, SETTINGS.p1_controls)
+            return
 
-        # Player 1
-        if key == c1["left"]:
-            self.p1.move_left = True
-        elif key == c1["right"]:
-            self.p1.move_right = True
-        elif key == c1["up"]:
-            self.p1.up_held = True
-            self.p1.jump_pressed = True
-            self.p1.jump_held = True
-        elif key == c1["jump"]:
-            self.p1.jump_pressed = True
-            self.p1.jump_held = True
-        elif key == c1["down"]:
-            self.p1.crouching = True
-        elif key == c1["attack"]:
-            self.p1.attack_pressed = True
-        elif key == c1["heavy"]:
-            self.p1.charge_pressed = True
-            self.p1.charge_held = True
-        elif key == c1["shield"]:
-            self.p1.shield_held = True
-            self.p1.trigger_tech_window()
-
-        # Player 2
-        if key == c2["left"]:
-            self.p2.move_left = True
-        elif key == c2["right"]:
-            self.p2.move_right = True
-        elif key == c2["up"]:
-            self.p2.up_held = True
-            self.p2.jump_pressed = True
-            self.p2.jump_held = True
-        elif key == c2["jump"]:
-            self.p2.jump_pressed = True
-            self.p2.jump_held = True
-        elif key == c2["down"]:
-            self.p2.crouching = True
-        elif key == c2["attack"]:
-            self.p2.attack_pressed = True
-        elif key == c2["heavy"]:
-            self.p2.charge_pressed = True
-            self.p2.charge_held = True
-        elif key == c2["shield"]:
-            self.p2.shield_held = True
-            self.p2.trigger_tech_window()
+        self._apply_key_press_to_fighter(self.p1, key, SETTINGS.p1_controls)
+        if len(self.fighters) >= 2:
+            self._apply_key_press_to_fighter(self.p2, key, SETTINGS.p2_controls)
 
     def on_key_release(self, key: int, modifiers: int):
-        c1 = SETTINGS.p1_controls
-        c2 = SETTINGS.p2_controls
+        net = getattr(self.window, "net", None)
+        if net is not None and net.player_slot is not None and 1 <= net.player_slot <= len(self.fighters):
+            self._apply_key_release_to_fighter(self.fighters[net.player_slot - 1], key, SETTINGS.p1_controls)
+            return
 
-        # Player 1
-        if key == c1["left"]:
-            self.p1.move_left = False
-        elif key == c1["right"]:
-            self.p1.move_right = False
-        elif key == c1["up"]:
-            self.p1.up_held = False
-            self.p1.jump_held = False
-        elif key == c1["jump"]:
-            self.p1.jump_held = False
-        elif key == c1["down"]:
-            self.p1.crouching = False
-        elif key == c1["heavy"]:
-            self.p1.charge_held = False
-        elif key == c1["shield"]:
-            self.p1.shield_held = False
-
-        # Player 2
-        if key == c2["left"]:
-            self.p2.move_left = False
-        elif key == c2["right"]:
-            self.p2.move_right = False
-        elif key == c2["up"]:
-            self.p2.up_held = False
-            self.p2.jump_held = False
-        elif key == c2["jump"]:
-            self.p2.jump_held = False
-        elif key == c2["down"]:
-            self.p2.crouching = False
-        elif key == c2["heavy"]:
-            self.p2.charge_held = False
-        elif key == c2["shield"]:
-            self.p2.shield_held = False
+        self._apply_key_release_to_fighter(self.p1, key, SETTINGS.p1_controls)
+        if len(self.fighters) >= 2:
+            self._apply_key_release_to_fighter(self.p2, key, SETTINGS.p2_controls)
