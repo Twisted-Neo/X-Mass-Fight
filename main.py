@@ -17,7 +17,7 @@ import arcade
 from config import WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH
 from network import P2PNode
 from settings import SETTINGS
-from views import LobbyView, TitleView
+from views.views import LobbyView, TitleView
 
 
 class XMassFightWindow(arcade.Window):

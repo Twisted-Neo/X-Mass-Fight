@@ -3,11 +3,13 @@
 import math
 import random
 import arcade
+import time
 
 import config
 from assets import get_fighter_animations
 from bloom import get_bloom_renderer
 from characters import CHARACTER_ROSTER
+from online_client import OnlineClient
 from config import (
     ATTACK_REACH, BASE_KNOCKBACK_X, BASE_KNOCKBACK_Y, BOTTOM_BLAST_ZONE,
     CAMERA_LERP_SPEED, CAMERA_MAX_ZOOM, CAMERA_MIN_ZOOM,
@@ -37,6 +39,114 @@ PLAY_AREA_MAX_X = float(WINDOW_WIDTH)
 PLAY_AREA_MIN_Y = 0.0
 PLAY_AREA_MAX_Y = float(WINDOW_HEIGHT)
 
+DEFAULT_ONLINE_SERVER_URL = "ws://localhost:8765"
+ONLINE_TIMEOUT_SECONDS = 6.0
+ROOM_REFRESH_INTERVAL = 3.5
+
+
+def _get_online_server_url() -> str:
+    return getattr(config, "ONLINE_SERVER_URL", DEFAULT_ONLINE_SERVER_URL)
+
+def _ensure_online_client(window, force_reconnect: bool = False) -> OnlineClient:
+    client: OnlineClient | None = getattr(window, "online", None)
+    if force_reconnect and client is not None:
+        client.stop()
+        client = None
+
+    if client is None:
+        client = OnlineClient(_get_online_server_url())
+        window.online = client
+        client.start()
+    elif not client.connected and not (client._thread and client._thread.is_alive()):
+        client.start()
+    return client
+
+def _stop_online_client(window) -> None:
+    client: OnlineClient | None = getattr(window, "online", None)
+    if client is not None:
+        if client.room_code:
+            client.leave_room()
+        client.stop()
+        window.online = None
+
+def _normalize_room_players(room: dict) -> list[dict]:
+    """Normalize server player structures into sorted [{'player_id': int, 'name': str}]."""
+    raw = room.get("players", [])
+    result: list[dict] = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                pid = int(k)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(v, dict):
+                name = str(v.get("name") or v.get("player_name") or f"Player {pid + 1}")
+            else:
+                name = str(v)
+            result.append({"player_id": pid, "name": name})
+    elif isinstance(raw, list):
+        for idx, entry in enumerate(raw):
+            if isinstance(entry, dict):
+                pid = int(entry.get("player_id", entry.get("id", idx)))
+                name = str(entry.get("name") or entry.get("player_name") or f"Player {pid + 1}")
+                result.append({"player_id": pid, "name": name})
+            else:
+                result.append({"player_id": idx, "name": str(entry)})
+    result.sort(key=lambda p: p["player_id"])
+    return result
+
+def _room_player_count(room: dict) -> int:
+    if "player_count" in room:
+        return int(room["player_count"])
+    if "num_players" in room:
+        return int(room["num_players"])
+    players = room.get("players", [])
+    if isinstance(players, int):
+        return players
+    return len(players)
+
+def _format_server_error(msg: dict) -> str:
+    raw = str(msg.get("message") or msg.get("error") or msg.get("code") or "Connection error").strip()
+    low = raw.lower()
+    if "not found" in low or "not_found" in low or "invalid_code" in low:
+        return "Room not found"
+    if "full" in low:
+        return "Room is full"
+    if "in_match" in low or "in progress" in low or "already started" in low:
+        return "Match already in progress"
+    if "timeout" in low or "timed out" in low:
+        return "Connection timed out"
+    return raw
+
+def _extract_relay_message(msg: dict) -> tuple[int | None, dict | None]:
+    """Extract (sender_id, payload) from relayed to_host / broadcast / to_player events."""
+    payload = msg.get("payload")
+    if not isinstance(payload, dict):
+        return None, None
+    sender = msg.get("sender_id", msg.get("from_id", msg.get("player_id")))
+    try:
+        sender_id = int(sender) if sender is not None else None
+    except (TypeError, ValueError):
+        sender_id = None
+    return sender_id, payload
+
+def _get_roster_preview_texture(char_id: str):
+    """Best-effort idle preview texture for lobby character cards."""
+    try:
+        anims = get_fighter_animations(char_id)
+        if isinstance(anims, dict):
+            branch = anims.get("RIGHT", anims)
+            if isinstance(branch, dict):
+                for key in ("IDLE", "idle", "STAND", "RUN"):
+                    frames = branch.get(key)
+                    if frames:
+                        return frames[0]
+                for frames in branch.values():
+                    if frames:
+                        return frames[0]
+    except Exception:
+        pass
+    return None
 
 def _activate_default_camera(window: arcade.Window):
     if hasattr(window, "sync_default_camera"):
@@ -93,30 +203,35 @@ class TitleView(arcade.View):
     def __init__(self):
         super().__init__()
         self.stage = HolidayStage(include_platforms=False, snow_count=130)
-        self.options = ["START BATTLE", "SETTINGS", "QUIT"]
+        self.options = ["START BATTLE", "ONLINE MULTIPLAYER", "SETTINGS", "QUIT"]
         self.selected = 0
 
         self.title_lbl = arcade.Text(
-            "X-MASS-FIGHT", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.70, COLOR_GOLD,
+            "X-MASS-FIGHT", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.72, COLOR_GOLD,
             font_size=84, anchor_x="center", bold=True,
         )
         self.sub_lbl = arcade.Text(
-            "HOLIDAY BRAWL - ULTIMATE EDITION", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.60, COLOR_TEXT,
+            "HOLIDAY BRAWL - ULTIMATE EDITION", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.62, COLOR_TEXT,
             font_size=28, anchor_x="center",
         )
         self.hint_lbl = arcade.Text(
             "Mouse or W/S / Up/Down: Navigate   |   Click or Enter / Space: Select",
-            WINDOW_WIDTH * 0.5, 60, COLOR_TEXT_DIM, font_size=18, anchor_x="center",
+            WINDOW_WIDTH * 0.5, 52, COLOR_TEXT_DIM, font_size=18, anchor_x="center",
         )
         self.option_boxes: list[tuple[float, float, float, float]] = []
         self.option_lbls: list[arcade.Text] = []
         for i, opt in enumerate(self.options):
-            oy = WINDOW_HEIGHT * 0.43 - i * 64.0
-            self.option_boxes.append((WINDOW_WIDTH * 0.5, oy + 10.0, 480.0, 52.0))
+            oy = WINDOW_HEIGHT * 0.46 - i * 60.0
+            self.option_boxes.append((WINDOW_WIDTH * 0.5, oy + 10.0, 520.0, 50.0))
             self.option_lbls.append(
-                arcade.Text(opt, WINDOW_WIDTH * 0.5, oy, COLOR_TEXT_DIM, 32, anchor_x="center")
+                arcade.Text(opt, WINDOW_WIDTH * 0.5, oy, COLOR_TEXT_DIM, 30, anchor_x="center")
             )
         self._refresh_menu_labels()
+
+    def on_show_view(self):
+        client = getattr(self.window, "online", None)
+        if client is not None and client.room_code:
+            client.leave_room()
 
     def _refresh_menu_labels(self):
         for i, lbl in enumerate(self.option_lbls):
@@ -129,9 +244,12 @@ class TitleView(arcade.View):
         choice = self.options[self.selected]
         if choice == "START BATTLE":
             self.window.show_view(CharacterSelectView())
+        elif choice == "ONLINE MULTIPLAYER":
+            self.window.show_view(OnlineMenuView())
         elif choice == "SETTINGS":
             self.window.show_view(SettingsView())
         else:
+            _stop_online_client(self.window)
             arcade.exit()
 
     def on_update(self, delta_time: float):
@@ -183,6 +301,626 @@ class TitleView(arcade.View):
                 self._activate_choice()
                 return
 
+class OnlineMenuView(arcade.View):
+    """Online multiplayer hub: public room browser, host room, and 5-letter code join."""
+
+    VISIBLE_ROOM_ROWS = 7
+
+    def __init__(self, initial_error: str = "", player_name: str = ""):
+        super().__init__()
+        self.stage = HolidayStage(include_platforms=False, snow_count=95)
+        self.client: OnlineClient | None = None
+
+        self.player_name = player_name.strip() or f"Brawler{random.randint(10, 99)}"
+        self.room_name = "Holiday Brawl"
+        self.room_code_input = ""
+        self.host_max_players = 4
+        self.host_is_public = True
+
+        self.active_field: str | None = None  # "player_name" | "room_name" | "room_code"
+        self.hovered_key: str | None = None
+        self.cursor_blink = 0.0
+
+        self.rooms: list[dict] = []
+        self.selected_room_idx: int = -1
+        self.scroll_offset: int = 0
+        self.refresh_timer: float = 0.0
+
+        self.pending_action: str | None = None  # "connecting" | "creating" | "joining"
+        self.pending_timer: float = 0.0
+        self.error_msg: str = initial_error
+        self.error_timer: float = 6.0 if initial_error else 0.0
+
+        self._build_layout()
+        self._build_texts()
+
+    def _build_layout(self):
+        w, h = float(WINDOW_WIDTH), float(WINDOW_HEIGHT)
+        margin = w * 0.045
+        gap = w * 0.025
+
+        # Top bar
+        self.top_bar_y = h - 54.0
+        self.name_box = (w * 0.56, self.top_bar_y, 240.0, 38.0)
+        self.reconnect_box = (w - margin - 72.0, self.top_bar_y, 144.0, 36.0)
+
+        # Two main columns
+        content_top = h - 108.0
+        content_bottom = 96.0
+        content_h = content_top - content_bottom
+        content_cy = (content_top + content_bottom) * 0.5
+
+        left_w = (w - margin * 2 - gap) * 0.57
+        right_w = (w - margin * 2 - gap) * 0.43
+        left_cx = margin + left_w * 0.5
+        right_cx = margin + left_w + gap + right_w * 0.5
+
+        self.browser_panel = (left_cx, content_cy, left_w, content_h)
+        self.refresh_box = (left_cx + left_w * 0.5 - 78.0, content_top - 30.0, 128.0, 34.0)
+
+        # Room rows inside browser panel
+        rows_top = content_top - 78.0
+        row_h = 52.0
+        row_gap = 8.0
+        row_w = left_w - 36.0
+        self.room_row_boxes: list[tuple[float, float, float, float]] = []
+        self.room_join_boxes: list[tuple[float, float, float, float]] = []
+        for i in range(self.VISIBLE_ROOM_ROWS):
+            ry = rows_top - i * (row_h + row_gap) - row_h * 0.5
+            self.room_row_boxes.append((left_cx, ry, row_w, row_h))
+            self.room_join_boxes.append((left_cx + row_w * 0.5 - 52.0, ry, 86.0, 34.0))
+
+        # Right column split: Host Room (top) + Join by Code (bottom)
+        host_h = content_h * 0.60
+        join_h = content_h - host_h - 18.0
+        host_cy = content_top - host_h * 0.5
+        join_cy = content_bottom + join_h * 0.5
+
+        self.host_panel = (right_cx, host_cy, right_w, host_h)
+        self.join_panel = (right_cx, join_cy, right_w, join_h)
+
+        field_w = right_w - 44.0
+        self.room_name_box = (right_cx, content_top - 96.0, field_w, 40.0)
+
+        ctrl_y = content_top - 166.0
+        self.max_minus_box = (right_cx - field_w * 0.5 + 24.0, ctrl_y, 40.0, 36.0)
+        self.max_plus_box = (right_cx - field_w * 0.5 + 126.0, ctrl_y, 40.0, 36.0)
+        self.visibility_box = (right_cx + field_w * 0.5 - 92.0, ctrl_y, 184.0, 38.0)
+
+        self.host_btn_box = (right_cx, host_cy - host_h * 0.5 + 42.0, field_w, 46.0)
+
+        self.code_input_box = (right_cx - 78.0, join_cy - 14.0, field_w - 168.0, 44.0)
+        self.code_join_box = (right_cx + field_w * 0.5 - 74.0, join_cy - 14.0, 148.0, 44.0)
+
+        # Footer
+        self.back_box = (margin + 78.0, 46.0, 156.0, 42.0)
+
+    def _build_texts(self):
+        w = float(WINDOW_WIDTH)
+        margin = w * 0.045
+        bx, by, bw, bh = self.browser_panel
+        hx, hy, hw, hh = self.host_panel
+        jx, jy, jw, jh = self.join_panel
+
+        self.title_lbl = arcade.Text(
+            "ONLINE MULTIPLAYER", margin, self.top_bar_y, COLOR_GOLD,
+            font_size=34, anchor_y="center", bold=True,
+        )
+        self.name_tag_lbl = arcade.Text(
+            "NAME:", self.name_box[0] - self.name_box[2] * 0.5 - 12.0, self.top_bar_y,
+            COLOR_TEXT_DIM, font_size=15, anchor_x="right", anchor_y="center", bold=True,
+        )
+        self.name_val_lbl = arcade.Text(
+            "", self.name_box[0] - self.name_box[2] * 0.5 + 12.0, self.top_bar_y,
+            COLOR_TEXT, font_size=17, anchor_y="center",
+        )
+        self.status_lbl = arcade.Text(
+            "CONNECTING...", self.reconnect_box[0] - self.reconnect_box[2] * 0.5 - 16.0,
+            self.top_bar_y, COLOR_GOLD, font_size=15, anchor_x="right", anchor_y="center", bold=True,
+        )
+        self.reconnect_lbl = arcade.Text(
+            "RECONNECT", self.reconnect_box[0], self.reconnect_box[1],
+            COLOR_TEXT, font_size=14, anchor_x="center", anchor_y="center", bold=True,
+        )
+
+        # Browser panel texts
+        self.browser_title_lbl = arcade.Text(
+            "PUBLIC ROOMS", bx - bw * 0.5 + 20.0, by + bh * 0.5 - 30.0,
+            COLOR_GOLD, font_size=22, anchor_y="center", bold=True,
+        )
+        self.refresh_lbl = arcade.Text(
+            "REFRESH", self.refresh_box[0], self.refresh_box[1],
+            COLOR_TEXT, font_size=15, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.empty_rooms_lbl = arcade.Text(
+            "No public rooms open yet. Create one on the right!",
+            bx, by, COLOR_TEXT_DIM, font_size=17, anchor_x="center", anchor_y="center",
+        )
+        self.row_name_lbls: list[arcade.Text] = []
+        self.row_meta_lbls: list[arcade.Text] = []
+        self.row_btn_lbls: list[arcade.Text] = []
+        for i in range(self.VISIBLE_ROOM_ROWS):
+            rx, ry, rw, _ = self.room_row_boxes[i]
+            jbx, jby, _, _ = self.room_join_boxes[i]
+            self.row_name_lbls.append(
+                arcade.Text("", rx - rw * 0.5 + 14.0, ry + 8.0, COLOR_TEXT, 17, anchor_y="center", bold=True)
+            )
+            self.row_meta_lbls.append(
+                arcade.Text("", rx - rw * 0.5 + 14.0, ry - 12.0, COLOR_TEXT_DIM, 13, anchor_y="center")
+            )
+            self.row_btn_lbls.append(
+                arcade.Text("JOIN", jbx, jby, COLOR_TEXT, 14, anchor_x="center", anchor_y="center", bold=True)
+            )
+
+        # Host panel texts
+        self.host_title_lbl = arcade.Text(
+            "HOST ROOM", hx - hw * 0.5 + 22.0, hy + hh * 0.5 - 30.0,
+            COLOR_GOLD, font_size=22, anchor_y="center", bold=True,
+        )
+        self.room_name_tag_lbl = arcade.Text(
+            "ROOM NAME", hx - hw * 0.5 + 22.0, self.room_name_box[1] + 32.0,
+            COLOR_TEXT_DIM, font_size=13, anchor_y="center", bold=True,
+        )
+        self.room_name_val_lbl = arcade.Text(
+            "", self.room_name_box[0] - self.room_name_box[2] * 0.5 + 12.0, self.room_name_box[1],
+            COLOR_TEXT, font_size=17, anchor_y="center",
+        )
+        self.max_tag_lbl = arcade.Text(
+            "MAX PLAYERS", hx - hw * 0.5 + 22.0, self.max_minus_box[1] + 30.0,
+            COLOR_TEXT_DIM, font_size=13, anchor_y="center", bold=True,
+        )
+        self.max_minus_lbl = arcade.Text(
+            "-", self.max_minus_box[0], self.max_minus_box[1],
+            COLOR_TEXT, font_size=22, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.max_val_lbl = arcade.Text(
+            "4", (self.max_minus_box[0] + self.max_plus_box[0]) * 0.5, self.max_minus_box[1],
+            COLOR_GOLD, font_size=22, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.max_plus_lbl = arcade.Text(
+            "+", self.max_plus_box[0], self.max_plus_box[1],
+            COLOR_TEXT, font_size=22, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.vis_tag_lbl = arcade.Text(
+            "VISIBILITY", self.visibility_box[0] - self.visibility_box[2] * 0.5, self.visibility_box[1] + 30.0,
+            COLOR_TEXT_DIM, font_size=13, anchor_y="center", bold=True,
+        )
+        self.vis_val_lbl = arcade.Text(
+            "PUBLIC", self.visibility_box[0], self.visibility_box[1],
+            COLOR_TEXT, font_size=16, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.host_btn_lbl = arcade.Text(
+            "CREATE ROOM", self.host_btn_box[0], self.host_btn_box[1],
+            (20, 24, 34, 255), font_size=19, anchor_x="center", anchor_y="center", bold=True,
+        )
+
+        # Join-by-code panel texts
+        self.join_title_lbl = arcade.Text(
+            "JOIN BY 5-LETTER CODE", jx - jw * 0.5 + 22.0, jy + jh * 0.5 - 30.0,
+            COLOR_GOLD, font_size=20, anchor_y="center", bold=True,
+        )
+        self.code_val_lbl = arcade.Text(
+            "", self.code_input_box[0], self.code_input_box[1],
+            COLOR_TEXT, font_size=22, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.code_join_lbl = arcade.Text(
+            "JOIN CODE", self.code_join_box[0], self.code_join_box[1],
+            COLOR_TEXT, font_size=16, anchor_x="center", anchor_y="center", bold=True,
+        )
+
+        # Footer & toast banner
+        self.back_lbl = arcade.Text(
+            "BACK (ESC)", self.back_box[0], self.back_box[1],
+            COLOR_TEXT, font_size=16, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.toast_lbl = arcade.Text(
+            "", w * 0.5 + 70.0, 46.0, (255, 110, 110, 255),
+            font_size=17, anchor_x="center", anchor_y="center", bold=True,
+        )
+
+    def _set_error(self, message: str):
+        self.error_msg = message
+        self.error_timer = 6.0
+
+    def _start_pending(self, action: str):
+        self.pending_action = action
+        self.pending_timer = ONLINE_TIMEOUT_SECONDS
+        self.error_msg = ""
+        self.error_timer = 0.0
+
+    def on_show_view(self):
+        self.client = _ensure_online_client(self.window, force_reconnect=False)
+        if self.client.connected:
+            self.client.request_room_list()
+            self.refresh_timer = ROOM_REFRESH_INTERVAL
+        else:
+            self._start_pending("connecting")
+
+    def _submit_create_room(self):
+        if not self.client or not self.client.connected:
+            self._set_error("Connection timed out")
+            return
+        rname = self.room_name.strip() or "Holiday Brawl"
+        pname = self.player_name.strip() or "Player"
+        self._start_pending("creating")
+        self.client.create_room(
+            room_name=rname,
+            host_name=pname,
+            max_players=self.host_max_players,
+            is_public=self.host_is_public,
+        )
+
+    def _submit_join_code(self, code: str):
+        if not self.client or not self.client.connected:
+            self._set_error("Connection timed out")
+            return
+        clean = code.strip().upper()
+        if len(clean) != 5:
+            self._set_error("Enter a valid 5-letter room code")
+            return
+        pname = self.player_name.strip() or "Player"
+        self._start_pending("joining")
+        self.client.join_room(clean, pname)
+
+    def _process_network_events(self):
+        if not self.client:
+            return
+        for msg in self.client.poll_events():
+            mtype = msg.get("type")
+            if mtype == "connected":
+                if self.pending_action == "connecting":
+                    self.pending_action = None
+                self.error_msg = ""
+                self.client.request_room_list()
+                self.refresh_timer = ROOM_REFRESH_INTERVAL
+
+            elif mtype == "disconnected":
+                self.pending_action = None
+                self.rooms = []
+                reason = str(msg.get("reason", "")).lower()
+                if "timed out" in reason or "timeout" in reason or "refused" in reason:
+                    self._set_error("Connection timed out")
+                else:
+                    self._set_error("Disconnected from server")
+
+            elif mtype == "room_list":
+                raw_rooms = msg.get("rooms", [])
+                self.rooms = [r for r in raw_rooms if isinstance(r, dict)]
+                max_scroll = max(0, len(self.rooms) - self.VISIBLE_ROOM_ROWS)
+                self.scroll_offset = min(self.scroll_offset, max_scroll)
+                if self.selected_room_idx >= len(self.rooms):
+                    self.selected_room_idx = -1
+
+            elif mtype in ("room_created", "room_joined"):
+                self.pending_action = None
+                room = msg.get("room", {})
+                self.window.show_view(OnlineLobbyView(room_data=room, player_name=self.player_name))
+                return
+
+            elif mtype == "error":
+                self.pending_action = None
+                self._set_error(_format_server_error(msg))
+
+    def on_update(self, delta_time: float):
+        dt = min(delta_time, MAX_FRAME_TIME)
+        self.stage.update(dt)
+        self.cursor_blink += dt
+
+        if self.error_timer > 0.0:
+            self.error_timer = max(0.0, self.error_timer - dt)
+            if self.error_timer == 0.0:
+                self.error_msg = ""
+
+        if self.pending_action is not None:
+            self.pending_timer -= dt
+            if self.pending_timer <= 0.0:
+                self.pending_action = None
+                self._set_error("Connection timed out")
+
+        if self.client and self.client.connected:
+            self.refresh_timer -= dt
+            if self.refresh_timer <= 0.0:
+                self.client.request_room_list()
+                self.refresh_timer = ROOM_REFRESH_INTERVAL
+
+        self._process_network_events()
+
+    def _draw_button(self, box, hovered: bool, primary: bool = False, disabled: bool = False):
+        cx, cy, bw, bh = box
+        if disabled:
+            fill = (34, 40, 56, 175)
+            rim = (80, 90, 112, 140)
+        elif primary:
+            fill = (255, 224, 96, 255) if hovered else (240, 200, 72, 240)
+            rim = (255, 248, 190, 255)
+        else:
+            fill = (54, 72, 108, 235) if hovered else (30, 42, 66, 220)
+            rim = COLOR_GOLD if hovered else (115, 142, 188, 175)
+        arcade.draw_rect_filled(arcade.XYWH(cx, cy, bw, bh), fill)
+        arcade.draw_rect_outline(arcade.XYWH(cx, cy, bw, bh), rim, border_width=2)
+
+    def _draw_input_box(self, box, active: bool):
+        cx, cy, bw, bh = box
+        fill = (22, 32, 52, 245) if active else (16, 23, 38, 225)
+        rim = COLOR_GOLD if active else (95, 120, 162, 175)
+        arcade.draw_rect_filled(arcade.XYWH(cx, cy, bw, bh), fill)
+        arcade.draw_rect_outline(arcade.XYWH(cx, cy, bw, bh), rim, border_width=2)
+
+    def on_draw(self):
+        self.clear()
+        _begin_frame(self.window)
+        _draw_stage_with_optional_bloom(self.window, self.stage)
+
+        caret = "|" if int(self.cursor_blink * 2.2) % 2 == 0 else ""
+
+        # Top header strip
+        arcade.draw_rect_filled(
+            arcade.XYWH(WINDOW_WIDTH * 0.5, self.top_bar_y, WINDOW_WIDTH, 66.0),
+            (12, 18, 32, 215),
+        )
+        self.title_lbl.draw()
+        self.name_tag_lbl.draw()
+        self._draw_input_box(self.name_box, self.active_field == "player_name")
+        self.name_val_lbl.text = self.player_name + (caret if self.active_field == "player_name" else "")
+        self.name_val_lbl.draw()
+
+        connected = bool(self.client and self.client.connected)
+        if connected:
+            self.status_lbl.text = "SERVER ONLINE"
+            self.status_lbl.color = (110, 235, 145, 255)
+        elif self.pending_action == "connecting":
+            self.status_lbl.text = "CONNECTING..."
+            self.status_lbl.color = COLOR_GOLD
+        else:
+            self.status_lbl.text = "OFFLINE"
+            self.status_lbl.color = (255, 105, 105, 255)
+        self.status_lbl.draw()
+
+        self._draw_button(self.reconnect_box, self.hovered_key == "reconnect")
+        self.reconnect_lbl.draw()
+
+        # Left panel: Public Room Browser
+        for panel in (self.browser_panel, self.host_panel, self.join_panel):
+            px, py, pw, ph = panel
+            arcade.draw_rect_filled(arcade.XYWH(px, py, pw, ph), (14, 20, 36, 220))
+            arcade.draw_rect_outline(arcade.XYWH(px, py, pw, ph), (92, 120, 168, 170), border_width=2)
+
+        self.browser_title_lbl.draw()
+        self._draw_button(self.refresh_box, self.hovered_key == "refresh", disabled=not connected)
+        self.refresh_lbl.draw()
+
+        if not self.rooms:
+            self.empty_rooms_lbl.text = (
+                "Connecting to lobby server..." if not connected
+                else "No public rooms open yet. Host one on the right!"
+            )
+            self.empty_rooms_lbl.draw()
+        else:
+            visible = self.rooms[self.scroll_offset:self.scroll_offset + self.VISIBLE_ROOM_ROWS]
+            for i, room in enumerate(visible):
+                real_idx = self.scroll_offset + i
+                rx, ry, rw, rh = self.room_row_boxes[i]
+                count = _room_player_count(room)
+                max_p = int(room.get("max_players", 4))
+                in_match = bool(room.get("in_match", False))
+                full = count >= max_p
+                code = str(room.get("room_code") or room.get("code") or "-----")
+                rname = str(room.get("room_name") or room.get("name") or "Room")
+                host = str(room.get("host_name") or room.get("host") or "Host")
+
+                is_sel = real_idx == self.selected_room_idx or self.hovered_key == f"row_{i}"
+                row_fill = (38, 52, 82, 225) if is_sel else (22, 32, 52, 205)
+                row_rim = COLOR_GOLD if is_sel else (74, 96, 136, 150)
+                arcade.draw_rect_filled(arcade.XYWH(rx, ry, rw, rh), row_fill)
+                arcade.draw_rect_outline(arcade.XYWH(rx, ry, rw, rh), row_rim, border_width=1.5)
+
+                self.row_name_lbls[i].text = f"{rname}  [{code}]"
+                status_tag = "IN MATCH" if in_match else ("FULL" if full else "OPEN")
+                self.row_meta_lbls[i].text = f"Host: {host}   |   Players: {count}/{max_p}   |   {status_tag}"
+                self.row_name_lbls[i].draw()
+                self.row_meta_lbls[i].draw()
+
+                can_join = connected and not full and not in_match and self.pending_action is None
+                self._draw_button(
+                    self.room_join_boxes[i],
+                    hovered=(self.hovered_key == f"join_{i}" and can_join),
+                    primary=can_join,
+                    disabled=not can_join,
+                )
+                self.row_btn_lbls[i].text = "FULL" if full else ("BUSY" if in_match else "JOIN")
+                self.row_btn_lbls[i].color = (20, 24, 34, 255) if can_join else COLOR_TEXT_DIM
+                self.row_btn_lbls[i].draw()
+
+        # Right Top: Host Room
+        self.host_title_lbl.draw()
+        self.room_name_tag_lbl.draw()
+        self._draw_input_box(self.room_name_box, self.active_field == "room_name")
+        self.room_name_val_lbl.text = self.room_name + (caret if self.active_field == "room_name" else "")
+        self.room_name_val_lbl.draw()
+
+        self.max_tag_lbl.draw()
+        self._draw_button(self.max_minus_box, self.hovered_key == "max_minus", disabled=self.host_max_players <= 2)
+        self._draw_button(self.max_plus_box, self.hovered_key == "max_plus", disabled=self.host_max_players >= 4)
+        self.max_minus_lbl.draw()
+        self.max_val_lbl.text = str(self.host_max_players)
+        self.max_val_lbl.draw()
+        self.max_plus_lbl.draw()
+
+        self.vis_tag_lbl.draw()
+        self._draw_button(self.visibility_box, self.hovered_key == "visibility")
+        self.vis_val_lbl.text = "PUBLIC (LISTED)" if self.host_is_public else "PRIVATE (CODE)"
+        self.vis_val_lbl.color = (115, 235, 155, 255) if self.host_is_public else COLOR_GOLD
+        self.vis_val_lbl.draw()
+
+        can_host = connected and self.pending_action is None
+        self._draw_button(self.host_btn_box, self.hovered_key == "host_btn" and can_host, primary=True, disabled=not can_host)
+        self.host_btn_lbl.text = "CREATING..." if self.pending_action == "creating" else "HOST ROOM"
+        self.host_btn_lbl.color = (20, 24, 34, 255) if can_host else COLOR_TEXT_DIM
+        self.host_btn_lbl.draw()
+
+        # Right Bottom: Join by Code
+        self.join_title_lbl.draw()
+        self._draw_input_box(self.code_input_box, self.active_field == "room_code")
+        if self.room_code_input or self.active_field == "room_code":
+            self.code_val_lbl.text = self.room_code_input + (caret if self.active_field == "room_code" else "")
+            self.code_val_lbl.color = COLOR_GOLD
+        else:
+            self.code_val_lbl.text = "ABCDE"
+            self.code_val_lbl.color = (110, 124, 150, 180)
+        self.code_val_lbl.draw()
+
+        can_code_join = connected and len(self.room_code_input) == 5 and self.pending_action is None
+        self._draw_button(
+            self.code_join_box,
+            self.hovered_key == "code_join" and can_code_join,
+            primary=can_code_join,
+            disabled=not can_code_join,
+        )
+        self.code_join_lbl.text = "JOINING..." if self.pending_action == "joining" else "JOIN ROOM"
+        self.code_join_lbl.color = (20, 24, 34, 255) if can_code_join else COLOR_TEXT_DIM
+        self.code_join_lbl.draw()
+
+        # Footer & Error / Status Toast
+        self._draw_button(self.back_box, self.hovered_key == "back")
+        self.back_lbl.draw()
+
+        if self.error_msg:
+            arcade.draw_rect_filled(
+                arcade.XYWH(self.toast_lbl.x, self.toast_lbl.y, 560.0, 40.0),
+                (95, 22, 32, 235),
+            )
+            arcade.draw_rect_outline(
+                arcade.XYWH(self.toast_lbl.x, self.toast_lbl.y, 560.0, 40.0),
+                (255, 110, 110, 230), border_width=2,
+            )
+            self.toast_lbl.text = self.error_msg
+            self.toast_lbl.draw()
+
+        _end_frame(self.window)
+
+    def _hit_test(self, vx: float, vy: float) -> str | None:
+        checks = [
+            ("reconnect", self.reconnect_box),
+            ("refresh", self.refresh_box),
+            ("max_minus", self.max_minus_box),
+            ("max_plus", self.max_plus_box),
+            ("visibility", self.visibility_box),
+            ("host_btn", self.host_btn_box),
+            ("code_join", self.code_join_box),
+            ("back", self.back_box),
+        ]
+        for key, box in checks:
+            if _in_box(vx, vy, box):
+                return key
+        visible_count = min(self.VISIBLE_ROOM_ROWS, max(0, len(self.rooms) - self.scroll_offset))
+        for i in range(visible_count):
+            if _in_box(vx, vy, self.room_join_boxes[i]):
+                return f"join_{i}"
+            if _in_box(vx, vy, self.room_row_boxes[i]):
+                return f"row_{i}"
+        return None
+
+    def on_mouse_motion(self, x: float, y: float, dx: float, dy: float):
+        vx, vy = _to_virtual(self.window, x, y)
+        self.hovered_key = self._hit_test(vx, vy)
+
+    def on_mouse_scroll(self, x: int, y: int, scroll_x: int, scroll_y: int):
+        max_scroll = max(0, len(self.rooms) - self.VISIBLE_ROOM_ROWS)
+        if max_scroll <= 0:
+            return
+        step = -1 if scroll_y > 0 else 1
+        self.scroll_offset = max(0, min(max_scroll, self.scroll_offset + step))
+
+    def on_mouse_press(self, x: float, y: float, button: int, modifiers: int):
+        if button != arcade.MOUSE_BUTTON_LEFT:
+            return
+        vx, vy = _to_virtual(self.window, x, y)
+
+        # Text field focus
+        if _in_box(vx, vy, self.name_box):
+            self.active_field = "player_name"
+            return
+        if _in_box(vx, vy, self.room_name_box):
+            self.active_field = "room_name"
+            return
+        if _in_box(vx, vy, self.code_input_box):
+            self.active_field = "room_code"
+            return
+        self.active_field = None
+
+        hit = self._hit_test(vx, vy)
+        if hit == "back":
+            self.window.show_view(TitleView())
+        elif hit == "reconnect":
+            self.client = _ensure_online_client(self.window, force_reconnect=True)
+            self._start_pending("connecting")
+        elif hit == "refresh":
+            if self.client and self.client.connected:
+                self.client.request_room_list()
+                self.refresh_timer = ROOM_REFRESH_INTERVAL
+        elif hit == "max_minus":
+            self.host_max_players = max(2, self.host_max_players - 1)
+        elif hit == "max_plus":
+            self.host_max_players = min(4, self.host_max_players + 1)
+        elif hit == "visibility":
+            self.host_is_public = not self.host_is_public
+        elif hit == "host_btn":
+            self._submit_create_room()
+        elif hit == "code_join":
+            self._submit_join_code(self.room_code_input)
+        elif hit and hit.startswith("join_"):
+            idx = self.scroll_offset + int(hit.split("_")[1])
+            if 0 <= idx < len(self.rooms):
+                room = self.rooms[idx]
+                code = str(room.get("room_code") or room.get("code") or "")
+                self._submit_join_code(code)
+        elif hit and hit.startswith("row_"):
+            idx = self.scroll_offset + int(hit.split("_")[1])
+            if 0 <= idx < len(self.rooms):
+                self.selected_room_idx = idx
+                code = str(self.rooms[idx].get("room_code") or self.rooms[idx].get("code") or "")
+                self.room_code_input = code[:5].upper()
+
+    def on_text(self, text: str):
+        if not self.active_field or not text:
+            return
+        ch = text[0]
+        if ord(ch) < 32:
+            return
+        if self.active_field == "player_name":
+            if len(self.player_name) < 16:
+                self.player_name += ch
+        elif self.active_field == "room_name":
+            if len(self.room_name) < 22:
+                self.room_name += ch
+        elif self.active_field == "room_code":
+            if ch.isalnum() and len(self.room_code_input) < 5:
+                self.room_code_input += ch.upper()
+
+    def on_key_press(self, key: int, modifiers: int):
+        if key == arcade.key.ESCAPE:
+            if self.active_field is not None:
+                self.active_field = None
+            else:
+                self.window.show_view(TitleView())
+            return
+
+        if key == arcade.key.BACKSPACE and self.active_field:
+            if self.active_field == "player_name":
+                self.player_name = self.player_name[:-1]
+            elif self.active_field == "room_name":
+                self.room_name = self.room_name[:-1]
+            elif self.active_field == "room_code":
+                self.room_code_input = self.room_code_input[:-1]
+            return
+
+        if key == arcade.key.ENTER:
+            if self.active_field == "room_code":
+                self._submit_join_code(self.room_code_input)
+            elif self.active_field == "room_name":
+                self._submit_create_room()
+            else:
+                self.active_field = None
 
 class SettingsView(arcade.View):
     """Display Mode, Resolution, Bloom, P1/P2 Keybinds, and Named Control Presets View."""
@@ -1300,150 +2038,527 @@ class CharacterSelectView(arcade.View):
                 self._refresh_panel_control_hints()
                 return
 
-class LobbyView(arcade.View):
-    def __init__(self):
-        super().__init__()
-        self.stage = HolidayStage(include_platforms=False, snow_count=100)
-        self.join_timer = 0.0
+class OnlineLobbyView(arcade.View):
+    """Pre-match online room lobby with live Public/Private toggle, fighter picks, and ready state."""
 
-        self.title_lbl = arcade.Text(
-            "MULTIPLAYER LOBBY", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.72, COLOR_GOLD,
-            font_size=56, anchor_x="center", bold=True,
+    def __init__(self, room_data: dict, player_name: str = ""):
+        super().__init__()
+        self.stage = HolidayStage(include_platforms=False, snow_count=95)
+        self.client: OnlineClient | None = None
+        self.player_name = player_name
+
+        self.room_code: str = ""
+        self.room_name: str = "Holiday Brawl"
+        self.is_public: bool = True
+        self.max_players: int = 4
+        self.players: list[dict] = []
+
+        # player_id -> {"char_idx": int, "ready": bool}
+        self.slot_state: dict[int, dict] = {}
+        self.hovered_key: str | None = None
+        self.notice_msg: str = ""
+        self.notice_timer: float = 0.0
+
+        self._apply_room_snapshot(room_data)
+        self._build_layout()
+        self._build_texts()
+
+    @property
+    def is_host(self) -> bool:
+        return bool(self.client and self.client.is_host)
+
+    @property
+    def local_pid(self) -> int:
+        if self.client and self.client.player_id is not None:
+            return self.client.player_id
+        return 0
+
+    def _apply_room_snapshot(self, room: dict):
+        if not isinstance(room, dict):
+            return
+        self.room_code = str(room.get("room_code") or room.get("code") or self.room_code or "-----")
+        self.room_name = str(room.get("room_name") or room.get("name") or self.room_name)
+        if "is_public" in room:
+            self.is_public = bool(room["is_public"])
+        if "max_players" in room:
+            self.max_players = max(2, min(4, int(room["max_players"])))
+        if "players" in room:
+            self.players = _normalize_room_players(room)
+
+        active_ids = {p["player_id"] for p in self.players}
+        for idx, p in enumerate(self.players):
+            pid = p["player_id"]
+            if pid not in self.slot_state:
+                self.slot_state[pid] = {
+                    "char_idx": idx % len(CHARACTER_ROSTER),
+                    "ready": False,
+                }
+        for stale_id in list(self.slot_state.keys()):
+            if stale_id not in active_ids:
+                del self.slot_state[stale_id]
+
+    def _build_layout(self):
+        w, h = float(WINDOW_WIDTH), float(WINDOW_HEIGHT)
+        margin = w * 0.045
+
+        self.header_y = h - 58.0
+        self.vis_toggle_box = (w - margin - 260.0, self.header_y, 200.0, 38.0)
+        self.max_minus_box = (w - margin - 118.0, self.header_y, 36.0, 36.0)
+        self.max_plus_box = (w - margin - 22.0, self.header_y, 36.0, 36.0)
+
+        # 4 fighter slot cards across the middle
+        card_gap = 20.0
+        total_w = w - margin * 2
+        card_w = (total_w - card_gap * 3) / 4.0
+        card_h = h * 0.56
+        card_cy = h * 0.49
+
+        self.card_boxes: list[tuple[float, float, float, float]] = []
+        self.prev_char_boxes: list[tuple[float, float, float, float]] = []
+        self.next_char_boxes: list[tuple[float, float, float, float]] = []
+        for i in range(4):
+            cx = margin + card_w * 0.5 + i * (card_w + card_gap)
+            self.card_boxes.append((cx, card_cy, card_w, card_h))
+            btn_y = card_cy - card_h * 0.5 + 82.0
+            self.prev_char_boxes.append((cx - card_w * 0.34, btn_y, 38.0, 36.0))
+            self.next_char_boxes.append((cx + card_w * 0.34, btn_y, 38.0, 36.0))
+
+        # Bottom action bar
+        bar_y = 62.0
+        self.leave_box = (margin + 92.0, bar_y, 184.0, 46.0)
+        self.ready_box = (w * 0.5, bar_y, 220.0, 48.0)
+        self.start_box = (w - margin - 125.0, bar_y, 250.0, 50.0)
+
+    def _build_texts(self):
+        w = float(WINDOW_WIDTH)
+        margin = w * 0.045
+
+        self.room_title_lbl = arcade.Text(
+            "", margin, self.header_y + 12.0, COLOR_GOLD, font_size=26, anchor_y="center", bold=True,
         )
-        self.count_lbl = arcade.Text(
-            "", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.54, COLOR_TEXT,
-            font_size=34, anchor_x="center", bold=True,
+        self.code_lbl = arcade.Text(
+            "", margin, self.header_y - 16.0, COLOR_TEXT, font_size=17, anchor_y="center", bold=True,
         )
-        self.status_lbl = arcade.Text(
-            "", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.44, COLOR_TEXT_DIM,
-            font_size=22, anchor_x="center",
+        self.vis_lbl = arcade.Text(
+            "", self.vis_toggle_box[0], self.vis_toggle_box[1],
+            COLOR_TEXT, font_size=15, anchor_x="center", anchor_y="center", bold=True,
         )
-        self.hint_lbl = arcade.Text(
-            "", WINDOW_WIDTH * 0.5, 65, COLOR_TEXT_DIM,
-            font_size=18, anchor_x="center",
+        self.max_minus_lbl = arcade.Text(
+            "-", self.max_minus_box[0], self.max_minus_box[1],
+            COLOR_TEXT, font_size=22, anchor_x="center", anchor_y="center", bold=True,
         )
+        self.max_val_lbl = arcade.Text(
+            "", (self.max_minus_box[0] + self.max_plus_box[0]) * 0.5, self.header_y,
+            COLOR_GOLD, font_size=18, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.max_plus_lbl = arcade.Text(
+            "+", self.max_plus_box[0], self.max_plus_box[1],
+            COLOR_TEXT, font_size=22, anchor_x="center", anchor_y="center", bold=True,
+        )
+
+        self.card_slot_lbls: list[arcade.Text] = []
+        self.card_name_lbls: list[arcade.Text] = []
+        self.card_char_lbls: list[arcade.Text] = []
+        self.card_ready_lbls: list[arcade.Text] = []
+        self.card_empty_lbls: list[arcade.Text] = []
+        self.arrow_l_lbls: list[arcade.Text] = []
+        self.arrow_r_lbls: list[arcade.Text] = []
+
+        for i in range(4):
+            cx, cy, cw, ch = self.card_boxes[i]
+            self.card_slot_lbls.append(
+                arcade.Text("", cx, cy + ch * 0.5 - 26.0, PLAYER_COLORS[i], 18, anchor_x="center", anchor_y="center", bold=True)
+            )
+            self.card_name_lbls.append(
+                arcade.Text("", cx, cy + ch * 0.5 - 54.0, COLOR_TEXT, 17, anchor_x="center", anchor_y="center", bold=True)
+            )
+            self.card_char_lbls.append(
+                arcade.Text("", cx, cy - ch * 0.5 + 82.0, COLOR_GOLD, 18, anchor_x="center", anchor_y="center", bold=True)
+            )
+            self.card_ready_lbls.append(
+                arcade.Text("", cx, cy - ch * 0.5 + 34.0, COLOR_TEXT_DIM, 16, anchor_x="center", anchor_y="center", bold=True)
+            )
+            self.card_empty_lbls.append(
+                arcade.Text("OPEN SLOT", cx, cy, COLOR_TEXT_DIM, 18, anchor_x="center", anchor_y="center")
+            )
+            lx, ly, _, _ = self.prev_char_boxes[i]
+            rx, ry, _, _ = self.next_char_boxes[i]
+            self.arrow_l_lbls.append(
+                arcade.Text("<", lx, ly, COLOR_TEXT, 20, anchor_x="center", anchor_y="center", bold=True)
+            )
+            self.arrow_r_lbls.append(
+                arcade.Text(">", rx, ry, COLOR_TEXT, 20, anchor_x="center", anchor_y="center", bold=True)
+            )
+
+        self.leave_lbl = arcade.Text(
+            "LEAVE ROOM", self.leave_box[0], self.leave_box[1],
+            COLOR_TEXT, font_size=16, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.ready_lbl = arcade.Text(
+            "READY UP", self.ready_box[0], self.ready_box[1],
+            COLOR_TEXT, font_size=18, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.start_lbl = arcade.Text(
+            "START MATCH", self.start_box[0], self.start_box[1],
+            (20, 24, 34, 255), font_size=19, anchor_x="center", anchor_y="center", bold=True,
+        )
+        self.notice_lbl = arcade.Text(
+            "", w * 0.5, 114.0, COLOR_GOLD, font_size=16, anchor_x="center", anchor_y="center", bold=True,
+        )
+
+    def on_show_view(self):
+        self.client = _ensure_online_client(self.window, force_reconnect=False)
+        if not self.players and self.client.player_id is not None:
+            self.players = [{"player_id": self.client.player_id, "name": self.player_name or "Player"}]
+            self.slot_state.setdefault(self.client.player_id, {"char_idx": 0, "ready": False})
+        if self.is_host:
+            self._broadcast_lobby_state()
+
+    def _set_notice(self, text: str):
+        self.notice_msg = text
+        self.notice_timer = 4.0
+
+    def _broadcast_lobby_state(self):
+        if not self.client or not self.is_host:
+            return
+        serialized = {str(pid): state for pid, state in self.slot_state.items()}
+        self.client.broadcast_state({"lobby_action": "lobby_sync", "slots": serialized})
+
+    def _send_local_pick(self):
+        if not self.client:
+            return
+        pid = self.local_pid
+        st = self.slot_state.setdefault(pid, {"char_idx": 0, "ready": False})
+        if self.is_host:
+            self._broadcast_lobby_state()
+        else:
+            self.client.send_input_to_host(
+                {
+                    "lobby_action": "update_pick",
+                    "char_idx": st["char_idx"],
+                    "ready": st["ready"],
+                }
+            )
+
+    def _cycle_local_char(self, delta: int):
+        st = self.slot_state.setdefault(self.local_pid, {"char_idx": 0, "ready": False})
+        st["char_idx"] = (st["char_idx"] + delta) % len(CHARACTER_ROSTER)
+        st["ready"] = False
+        self._send_local_pick()
+
+    def _toggle_local_ready(self):
+        st = self.slot_state.setdefault(self.local_pid, {"char_idx": 0, "ready": False})
+        st["ready"] = not st["ready"]
+        self._send_local_pick()
+
+    def _start_online_match_as_host(self):
+        if not self.client or not self.is_host:
+            return
+        if len(self.players) < 2:
+            self._set_notice("Need at least 2 players to start.")
+            return
+
+        ordered = self.players[:4]
+        player_order = [p["player_id"] for p in ordered]
+        char_ids = [
+            CHARACTER_ROSTER[self.slot_state.get(pid, {}).get("char_idx", 0) % len(CHARACTER_ROSTER)].char_id
+            for pid in player_order
+        ]
+        self.client.update_room(in_match=True)
+        self.client.broadcast_state(
+            {
+                "lobby_action": "start_match",
+                "player_order": player_order,
+                "char_ids": char_ids,
+            }
+        )
+        self._launch_fight_view(player_order, char_ids)
+
+    def _launch_fight_view(self, player_order: list[int], char_ids: list[str]):
+        num_players = max(2, min(4, len(char_ids)))
+        p1_cid = char_ids[0] if len(char_ids) > 0 else CHARACTER_ROSTER[0].char_id
+        p2_cid = char_ids[1] if len(char_ids) > 1 else CHARACTER_ROSTER[1 % len(CHARACTER_ROSTER)].char_id
+
+        # Store slot mapping for Phase 3 online FightView sync
+        self.window.online_match_info = {
+            "room_code": self.room_code,
+            "player_order": player_order[:num_players],
+            "char_ids": char_ids[:num_players],
+        }
+        fight = FightView(p1_char_id=p1_cid, p2_char_id=p2_cid, num_players=num_players)
+        if len(char_ids) > 2:
+            fight.char_ids = char_ids[:num_players]
+            fight.setup()
+        self.window.show_view(fight)
+
+    def _leave_room(self):
+        if self.client and self.client.connected:
+            self.client.leave_room()
+        self.window.show_view(OnlineMenuView(player_name=self.player_name))
+
+    def _process_network_events(self):
+        if not self.client:
+            return
+        for msg in self.client.poll_events():
+            mtype = msg.get("type")
+
+            if mtype in ("room_updated", "player_joined", "player_left"):
+                if "room" in msg:
+                    self._apply_room_snapshot(msg["room"])
+                elif mtype == "player_joined" and "player_id" in msg:
+                    pid = int(msg["player_id"])
+                    if not any(p["player_id"] == pid for p in self.players):
+                        self.players.append({"player_id": pid, "name": str(msg.get("player_name", f"Player {pid + 1}"))})
+                        self.players.sort(key=lambda p: p["player_id"])
+                        self.slot_state.setdefault(pid, {"char_idx": (len(self.players) - 1) % len(CHARACTER_ROSTER), "ready": False})
+                elif mtype == "player_left" and "player_id" in msg:
+                    pid = int(msg["player_id"])
+                    self.players = [p for p in self.players if p["player_id"] != pid]
+                    self.slot_state.pop(pid, None)
+
+                if self.is_host:
+                    self._broadcast_lobby_state()
+
+            elif mtype == "room_closed":
+                self.window.show_view(OnlineMenuView(initial_error="Host closed the room", player_name=self.player_name))
+                return
+
+            elif mtype == "disconnected":
+                self.window.show_view(OnlineMenuView(initial_error="Connection timed out", player_name=self.player_name))
+                return
+
+            elif mtype == "error":
+                self._set_notice(_format_server_error(msg))
+
+            else:
+                sender_id, payload = _extract_relay_message(msg)
+                if not payload:
+                    continue
+                action = payload.get("lobby_action")
+
+                if action == "update_pick" and self.is_host and sender_id is not None:
+                    self.slot_state[sender_id] = {
+                        "char_idx": int(payload.get("char_idx", 0)) % len(CHARACTER_ROSTER),
+                        "ready": bool(payload.get("ready", False)),
+                    }
+                    self._broadcast_lobby_state()
+
+                elif action == "lobby_sync" and not self.is_host:
+                    slots = payload.get("slots", {})
+                    if isinstance(slots, dict):
+                        for pid_str, st in slots.items():
+                            try:
+                                pid = int(pid_str)
+                            except ValueError:
+                                continue
+                            if isinstance(st, dict):
+                                self.slot_state[pid] = {
+                                    "char_idx": int(st.get("char_idx", 0)) % len(CHARACTER_ROSTER),
+                                    "ready": bool(st.get("ready", False)),
+                                }
+
+                elif action == "start_match" and not self.is_host:
+                    self._launch_fight_view(
+                        payload.get("player_order", []),
+                        payload.get("char_ids", []),
+                    )
+                    return
 
     def on_update(self, delta_time: float):
         dt = min(delta_time, MAX_FRAME_TIME)
         self.stage.update(dt)
-        net = getattr(self.window, "net", None)
-        if net is None:
-            return
+        if self.notice_timer > 0.0:
+            self.notice_timer = max(0.0, self.notice_timer - dt)
+            if self.notice_timer == 0.0:
+                self.notice_msg = ""
+        self._process_network_events()
 
-        if not net.is_host and net.player_slot is None:
-            self.join_timer += dt
-            if self.join_timer >= 0.25:
-                self.join_timer = 0.0
-                net.send_join_request()
-
-        if not net.is_host and net.match_started:
-            self.window.show_view(FightView(num_players=net.max_players))
-            return
-
-        if net.is_host:
-            self.count_lbl.text = f"MAX PLAYERS:  <  {net.max_players}  >"
-            self.status_lbl.text = f"Players Connected: {net.connected_count} / {net.max_players}"
-            self.hint_lbl.text = (
-                "LEFT/RIGHT: Change Max Players (2-4)   |   ENTER: START MATCH!"
-                if net.is_lobby_full
-                else "LEFT/RIGHT: Change Max Players (2-4)   |   Waiting for players..."
-            )
+    def _draw_button(self, box, hovered: bool, primary: bool = False, disabled: bool = False):
+        cx, cy, bw, bh = box
+        if disabled:
+            fill = (32, 38, 52, 175)
+            rim = (76, 86, 108, 140)
+        elif primary:
+            fill = (255, 224, 96, 255) if hovered else (240, 200, 72, 240)
+            rim = (255, 248, 190, 255)
         else:
-            slot_txt = f"Assigned Slot: P{net.player_slot}" if net.player_slot else "Connecting to Host..."
-            self.count_lbl.text = slot_txt
-            self.status_lbl.text = f"Lobby Size: {net.max_players} Players"
-            self.hint_lbl.text = "Waiting for Host to start match..."
+            fill = (54, 72, 108, 235) if hovered else (30, 42, 66, 220)
+            rim = COLOR_GOLD if hovered else (115, 142, 188, 175)
+        arcade.draw_rect_filled(arcade.XYWH(cx, cy, bw, bh), fill)
+        arcade.draw_rect_outline(arcade.XYWH(cx, cy, bw, bh), rim, border_width=2)
 
     def on_draw(self):
         self.clear()
         _begin_frame(self.window)
         _draw_stage_with_optional_bloom(self.window, self.stage)
-        self.title_lbl.draw()
-        self.count_lbl.draw()
-        self.status_lbl.draw()
-        self.hint_lbl.draw()
+
+        # Header strip
+        arcade.draw_rect_filled(
+            arcade.XYWH(WINDOW_WIDTH * 0.5, self.header_y, WINDOW_WIDTH, 76.0),
+            (12, 18, 32, 220),
+        )
+        self.room_title_lbl.text = self.room_name
+        self.room_title_lbl.draw()
+
+        vis_text = "PUBLIC" if self.is_public else "PRIVATE"
+        self.code_lbl.text = f"ROOM CODE: {self.room_code}   |   {vis_text}   |   {len(self.players)}/{self.max_players} PLAYERS"
+        self.code_lbl.draw()
+
+        if self.is_host:
+            self._draw_button(self.vis_toggle_box, self.hovered_key == "vis_toggle")
+            self.vis_lbl.text = "VISIBILITY: PUBLIC" if self.is_public else "VISIBILITY: PRIVATE"
+            self.vis_lbl.color = (115, 235, 155, 255) if self.is_public else COLOR_GOLD
+            self.vis_lbl.draw()
+
+            can_dec = self.max_players > max(2, len(self.players))
+            can_inc = self.max_players < 4
+            self._draw_button(self.max_minus_box, self.hovered_key == "max_minus" and can_dec, disabled=not can_dec)
+            self._draw_button(self.max_plus_box, self.hovered_key == "max_plus" and can_inc, disabled=not can_inc)
+            self.max_minus_lbl.draw()
+            self.max_val_lbl.text = f"MAX {self.max_players}"
+            self.max_val_lbl.draw()
+            self.max_plus_lbl.draw()
+
+        # Fighter Slot Cards
+        for i in range(4):
+            cx, cy, cw, ch = self.card_boxes[i]
+            locked_slot = i >= self.max_players
+            player = self.players[i] if i < len(self.players) else None
+            is_local = player is not None and player["player_id"] == self.local_pid
+
+            fill = (20, 30, 50, 230) if player else (14, 19, 32, 165)
+            rim = COLOR_GOLD if is_local else (PLAYER_COLORS[i] if player else (62, 76, 102, 130))
+            arcade.draw_rect_filled(arcade.XYWH(cx, cy, cw, ch), fill)
+            arcade.draw_rect_outline(arcade.XYWH(cx, cy, cw, ch), rim, border_width=3 if is_local else 2)
+
+            if locked_slot:
+                self.card_empty_lbls[i].text = "SLOT CLOSED"
+                self.card_empty_lbls[i].draw()
+                continue
+
+            if player is None:
+                self.card_empty_lbls[i].text = "OPEN SLOT"
+                self.card_empty_lbls[i].draw()
+                continue
+
+            pid = player["player_id"]
+            st = self.slot_state.get(pid, {"char_idx": i % len(CHARACTER_ROSTER), "ready": False})
+            spec = CHARACTER_ROSTER[st["char_idx"] % len(CHARACTER_ROSTER)]
+
+            role = " [HOST]" if pid == 0 else (" [YOU]" if is_local else "")
+            self.card_slot_lbls[i].text = f"P{i + 1}{role}"
+            self.card_slot_lbls[i].draw()
+
+            self.card_name_lbls[i].text = player["name"]
+            self.card_name_lbls[i].draw()
+
+            tex = _get_roster_preview_texture(spec.char_id)
+            if tex is not None:
+                arcade.draw_texture_rect(tex, arcade.XYWH(cx, cy + 12.0, 148.0, 148.0))
+            else:
+                arcade.draw_circle_filled(cx, cy + 12.0, 48.0, PLAYER_COLORS[i])
+
+            self.card_char_lbls[i].text = getattr(spec, "display_name", spec.char_id)
+            self.card_char_lbls[i].draw()
+
+            if is_local:
+                self._draw_button(self.prev_char_boxes[i], self.hovered_key == f"prev_{i}")
+                self._draw_button(self.next_char_boxes[i], self.hovered_key == f"next_{i}")
+                self.arrow_l_lbls[i].draw()
+                self.arrow_r_lbls[i].draw()
+
+            is_ready = bool(st.get("ready", False))
+            self.card_ready_lbls[i].text = "READY" if is_ready else "SELECTING..."
+            self.card_ready_lbls[i].color = (110, 238, 148, 255) if is_ready else COLOR_TEXT_DIM
+            self.card_ready_lbls[i].draw()
+
+        # Footer controls
+        self._draw_button(self.leave_box, self.hovered_key == "leave")
+        self.leave_lbl.draw()
+
+        local_ready = bool(self.slot_state.get(self.local_pid, {}).get("ready", False))
+        self._draw_button(self.ready_box, self.hovered_key == "ready", primary=local_ready)
+        self.ready_lbl.text = "READY!" if local_ready else "READY UP"
+        self.ready_lbl.color = (20, 24, 34, 255) if local_ready else COLOR_TEXT
+        self.ready_lbl.draw()
+
+        if self.is_host:
+            can_start = len(self.players) >= 2
+            self._draw_button(self.start_box, self.hovered_key == "start" and can_start, primary=True, disabled=not can_start)
+            self.start_lbl.text = "START MATCH" if can_start else "NEED 2+ PLAYERS"
+            self.start_lbl.color = (20, 24, 34, 255) if can_start else COLOR_TEXT_DIM
+            self.start_lbl.draw()
+
+        if self.notice_msg:
+            self.notice_lbl.text = self.notice_msg
+            self.notice_lbl.draw()
+
         _end_frame(self.window)
 
+    def _hit_test(self, vx: float, vy: float) -> str | None:
+        if _in_box(vx, vy, self.leave_box):
+            return "leave"
+        if _in_box(vx, vy, self.ready_box):
+            return "ready"
+        if self.is_host:
+            if _in_box(vx, vy, self.vis_toggle_box):
+                return "vis_toggle"
+            if _in_box(vx, vy, self.max_minus_box):
+                return "max_minus"
+            if _in_box(vx, vy, self.max_plus_box):
+                return "max_plus"
+            if _in_box(vx, vy, self.start_box):
+                return "start"
+        for i, p in enumerate(self.players[:4]):
+            if p["player_id"] == self.local_pid:
+                if _in_box(vx, vy, self.prev_char_boxes[i]):
+                    return f"prev_{i}"
+                if _in_box(vx, vy, self.next_char_boxes[i]):
+                    return f"next_{i}"
+        return None
+
+    def on_mouse_motion(self, x: float, y: float, dx: float, dy: float):
+        vx, vy = _to_virtual(self.window, x, y)
+        self.hovered_key = self._hit_test(vx, vy)
+
+    def on_mouse_press(self, x: float, y: float, button: int, modifiers: int):
+        if button != arcade.MOUSE_BUTTON_LEFT:
+            return
+        vx, vy = _to_virtual(self.window, x, y)
+        hit = self._hit_test(vx, vy)
+        if hit == "leave":
+            self._leave_room()
+        elif hit == "ready":
+            self._toggle_local_ready()
+        elif hit == "vis_toggle" and self.is_host and self.client:
+            self.is_public = not self.is_public
+            self.client.update_room(is_public=self.is_public)
+        elif hit == "max_minus" and self.is_host and self.client:
+            if self.max_players > max(2, len(self.players)):
+                self.max_players -= 1
+                self.client.update_room(max_players=self.max_players)
+        elif hit == "max_plus" and self.is_host and self.client:
+            if self.max_players < 4:
+                self.max_players += 1
+                self.client.update_room(max_players=self.max_players)
+        elif hit == "start" and self.is_host:
+            self._start_online_match_as_host()
+        elif hit and hit.startswith("prev_"):
+            self._cycle_local_char(-1)
+        elif hit and hit.startswith("next_"):
+            self._cycle_local_char(1)
+
     def on_key_press(self, key: int, modifiers: int):
-        net = getattr(self.window, "net", None)
         if key == arcade.key.ESCAPE:
-            self.window.show_view(TitleView())
-            return
-
-        if net is not None and net.is_host:
-            if key in (arcade.key.LEFT, arcade.key.A):
-                net.set_max_players(net.max_players - 1)
-            elif key in (arcade.key.RIGHT, arcade.key.D):
-                net.set_max_players(net.max_players + 1)
-            elif key in (arcade.key.ENTER, arcade.key.SPACE) and net.is_lobby_full:
-                net.send_start_match()
-                self.window.show_view(FightView(num_players=net.max_players))
-
-
-class FightView(arcade.View):
-    def __init__(self, p1_char_id: str = "Xteve", p2_char_id: str = "Xanta", num_players: int = 2):
-        super().__init__()
-        self.num_players = max(2, min(4, num_players))
-        roster_ids = [c.char_id for c in CHARACTER_ROSTER]
-        default_ids = [p1_char_id, p2_char_id, roster_ids[2 % len(roster_ids)], roster_ids[0]]
-        self.char_ids = default_ids[:self.num_players]
-
-        self.stage = HolidayStage(include_platforms=True, snow_count=120)
-        self.effects = EffectSystem()
-        self.world_camera = arcade.Camera2D()
-        self.gui_camera = arcade.Camera2D()
-        self.hud = MatchHUD(num_players=self.num_players)
-        self.player_tags = [
-            arcade.Text(f"P{i + 1}", 0, 0, PLAYER_COLORS[i], 14, anchor_x="center", bold=True)
-            for i in range(self.num_players)
-        ]
-        self.setup()
-
-    @property
-    def p1(self) -> Fighter:
-        return self.fighters[0]
-
-    @property
-    def p2(self) -> Fighter:
-        return self.fighters[1]
-
-    def _sync_camera_viewports(self, virtual_capture: bool = False):
-        if self.window is None:
-            return
-        if virtual_capture:
-            vp = arcade.LBWH(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT)
-        elif hasattr(self.window, "get_active_viewport"):
-            vp = self.window.get_active_viewport()
-        else:
-            fb_w, fb_h = self.window.get_framebuffer_size()
-            vp = getattr(self.window, "viewport_rect", arcade.LBWH(0, 0, fb_w, fb_h))
-
-    def _clear_fighter_inputs(self):
-        for f in self.fighters:
-            f.move_left = False
-            f.move_right = False
-            f.up_held = False
-            f.crouching = False
-            f.jump_pressed = False
-            f.jump_held = False
-            f.attack_pressed = False
-            f.charge_pressed = False
-            f.charge_held = False
-            f.shield_held = False
-
-    def _pack_fighter_inputs(self, f: Fighter) -> dict:
-        return {
-            "ml": f.move_left,
-            "mr": f.move_right,
-            "up": f.up_held,
-            "cr": f.crouching,
-            "jp": f.jump_pressed,
-            "jh": f.jump_held,
-            "ap": f.attack_pressed,
-            "cp": f.charge_pressed,
-            "ch": f.charge_held,
-            "sh": f.shield_held,
-        }
+            self._leave_room()
+        elif key in (arcade.key.LEFT, arcade.key.A):
+            self._cycle_local_char(-1)
+        elif key in (arcade.key.RIGHT, arcade.key.D):
+            self._cycle_local_char(1)
+        elif key == arcade.key.SPACE:
+            self._toggle_local_ready()
+        elif key == arcade.key.ENTER and self.is_host:
+            self._start_online_match_as_host()
 
     def _apply_remote_inputs(self, f: Fighter, inp: dict):
         if not inp:
