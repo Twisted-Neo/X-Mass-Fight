@@ -84,7 +84,7 @@ class TitleView(arcade.View):
     def __init__(self):
         super().__init__()
         self.stage = HolidayStage(include_platforms=False, snow_count=130)
-        self.options = ["START BATTLE", "SETTINGS", "CONTROLS", "QUIT"]
+        self.options = ["START BATTLE", "SETTINGS", "QUIT"]
         self.selected = 0
 
         self.title_lbl = arcade.Text(
@@ -122,8 +122,6 @@ class TitleView(arcade.View):
             self.window.show_view(CharacterSelectView())
         elif choice == "SETTINGS":
             self.window.show_view(SettingsView())
-        elif choice == "CONTROLS":
-            self.window.show_view(ControlsView())
         else:
             arcade.exit()
 
@@ -1284,94 +1282,6 @@ class CharacterSelectView(arcade.View):
                 SETTINGS.cycle_preset(p_num, step)
                 self._refresh_panel_control_hints()
                 return
-
-
-class ControlsView(arcade.View):
-    def __init__(self):
-        super().__init__()
-        self.stage = HolidayStage(include_platforms=False, snow_count=90)
-        c1 = SETTINGS.p1_controls
-        c2 = SETTINGS.p2_controls
-        self.back_hovered = False
-
-        self.header = arcade.Text(
-            "CONTROLS & MECHANICS", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.83, COLOR_GOLD,
-            font_size=48, anchor_x="center", bold=True,
-        )
-        self.p1_head = arcade.Text(f"PLAYER 1  [{SETTINGS.p1_preset}]", WINDOW_WIDTH * 0.30, WINDOW_HEIGHT * 0.66, COLOR_HUD_P1, 24, anchor_x="center", bold=True)
-        self.p1_body = arcade.Text(
-            f"Move / DI: {key_name(c1['left'])} / {key_name(c1['right'])}\n"
-            f"Jump / Double Jump: {key_name(c1['up'])} or {key_name(c1['jump'])} (Tap for Short Hop)\n"
-            f"Crouch / Fast Fall / Ledge Drop: {key_name(c1['down'])}\n"
-            f"Side Attack (2-Hit Combo): {key_name(c1['attack'])} -> {key_name(c1['attack'])}\n"
-            f"Up Slash / Air Meteor: {key_name(c1['up'])} + {key_name(c1['attack'])}  |  {key_name(c1['down'])} + {key_name(c1['attack'])} (Air)\n"
-            f"Ground Heavy Smash: Hold {key_name(c1['heavy'])}  (White -> Red -> Blue)\n"
-            f"Mid-Air Dash Recovery (2-Slash): {key_name(c1['heavy'])} in Mid-Air\n"
-            f"Shield / Tech: {key_name(c1['shield'])}  |  Ledge Grab: Touch Stage Corner",
-            WINDOW_WIDTH * 0.30 - 340, WINDOW_HEIGHT * 0.56, COLOR_TEXT, 16, multiline=True, width=680,
-        )
-        self.p2_head = arcade.Text(f"PLAYER 2  [{SETTINGS.p2_preset}]", WINDOW_WIDTH * 0.70, WINDOW_HEIGHT * 0.66, COLOR_HUD_P2, 24, anchor_x="center", bold=True)
-        self.p2_body = arcade.Text(
-            f"Move / DI: {key_name(c2['left'])} / {key_name(c2['right'])}\n"
-            f"Jump / Double Jump: {key_name(c2['up'])} or {key_name(c2['jump'])} (Tap for Short Hop)\n"
-            f"Crouch / Fast Fall / Ledge Drop: {key_name(c2['down'])}\n"
-            f"Side Attack (2-Hit Combo): {key_name(c2['attack'])} -> {key_name(c2['attack'])}\n"
-            f"Up Slash / Air Meteor: {key_name(c2['up'])} + {key_name(c2['attack'])}  |  {key_name(c2['down'])} + {key_name(c2['attack'])} (Air)\n"
-            f"Ground Heavy Smash: Hold {key_name(c2['heavy'])}  (White -> Red -> Blue)\n"
-            f"Mid-Air Dash Recovery (2-Slash): {key_name(c2['heavy'])} in Mid-Air\n"
-            f"Shield / Tech: {key_name(c2['shield'])}  |  Ledge Grab: Touch Stage Corner",
-            WINDOW_WIDTH * 0.70 - 340, WINDOW_HEIGHT * 0.56, COLOR_TEXT, 16, multiline=True, width=680,
-        )
-
-        self.back_btn_box = (WINDOW_WIDTH * 0.5, 130.0, 320.0, 50.0)
-        self.lbl_back = arcade.Text(
-            "< BACK TO MENU", self.back_btn_box[0], self.back_btn_box[1], COLOR_TEXT,
-            font_size=20, anchor_x="center", anchor_y="center", bold=True,
-        )
-        self.footer = arcade.Text(
-            "Create & load control presets in SETTINGS  |  F1 in-game toggles Hitboxes",
-            WINDOW_WIDTH * 0.5, 50, COLOR_TEXT_DIM, 17, anchor_x="center",
-        )
-
-    def on_update(self, delta_time: float):
-        self.stage.update(min(delta_time, MAX_FRAME_TIME))
-
-    def on_draw(self):
-        self.clear()
-        _draw_stage_with_optional_bloom(self.window, self.stage)
-        self.header.draw()
-
-        for cx, accent in ((WINDOW_WIDTH * 0.30, COLOR_HUD_P1), (WINDOW_WIDTH * 0.70, COLOR_HUD_P2)):
-            arcade.draw_rect_filled(arcade.XYWH(cx, WINDOW_HEIGHT * 0.48, 760, 440), COLOR_HUD_BG)
-            arcade.draw_rect_outline(arcade.XYWH(cx, WINDOW_HEIGHT * 0.48, 760, 440), accent, border_width=3)
-
-        self.p1_head.draw()
-        self.p1_body.draw()
-        self.p2_head.draw()
-        self.p2_body.draw()
-
-        bx, by, bw, bh = self.back_btn_box
-        arcade.draw_rect_filled(arcade.XYWH(bx, by, bw, bh), (42, 48, 76, 235) if self.back_hovered else COLOR_HUD_BG)
-        arcade.draw_rect_outline(arcade.XYWH(bx, by, bw, bh), COLOR_GOLD if self.back_hovered else (95, 115, 155, 220), border_width=3 if self.back_hovered else 2)
-        self.lbl_back.color = COLOR_GOLD if self.back_hovered else COLOR_TEXT
-        self.lbl_back.draw()
-
-        self.footer.draw()
-
-    def on_key_press(self, key: int, modifiers: int):
-        if key in (arcade.key.ESCAPE, arcade.key.ENTER, arcade.key.SPACE):
-            self.window.show_view(TitleView())
-
-    def on_mouse_motion(self, x: float, y: float, dx: float, dy: float):
-        vx, vy = _to_virtual(self.window, x, y)
-        self.back_hovered = _in_box(vx, vy, self.back_btn_box)
-
-    def on_mouse_press(self, x: float, y: float, button: int, modifiers: int):
-        if button != arcade.MOUSE_BUTTON_LEFT:
-            return
-        vx, vy = _to_virtual(self.window, x, y)
-        if _in_box(vx, vy, self.back_btn_box):
-            self.window.show_view(TitleView())
 
 class LobbyView(arcade.View):
     def __init__(self):
