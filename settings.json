@@ -4,18 +4,18 @@
     1920,
     1080
   ],
-  "bloom_enabled": true,
-  "p1_preset": "P1 Classic (WASD)",
-  "p2_preset": "P2 Classic (Arrows)",
+  "bloom_enabled": false,
+  "p1_preset": "Custom",
+  "p2_preset": "Custom",
   "p1_controls": {
     "left": 97,
     "right": 100,
     "up": 119,
     "down": 115,
     "jump": 32,
-    "attack": 106,
-    "heavy": 107,
-    "shield": 108
+    "attack": 102,
+    "heavy": 103,
+    "shield": 101
   },
   "p2_controls": {
     "left": 65361,
@@ -23,9 +23,9 @@
     "up": 65362,
     "down": 65364,
     "jump": 65506,
-    "attack": 65457,
-    "heavy": 65458,
-    "shield": 65459
+    "attack": 45,
+    "heavy": 46,
+    "shield": 44
   },
   "custom_presets": {}
 }
