@@ -41,7 +41,8 @@ PLAY_AREA_MAX_Y = float(WINDOW_HEIGHT)
 def _activate_default_camera(window: arcade.Window):
     if hasattr(window, "sync_default_camera"):
         window.sync_default_camera()
-    window.default_camera.use()
+    else:
+        window.default_camera.use()
 
 def _begin_frame(window: arcade.Window):
     if hasattr(window, "begin_scene_capture"):
@@ -67,6 +68,8 @@ def _draw_stage_with_optional_bloom(window: arcade.Window, stage: HolidayStage):
         with bloom.capture():
             stage.draw_backdrop()
             stage.draw_foreground()
+        if getattr(window, "_capturing_rt", False) and getattr(window, "_rt_fbo", None) is not None:
+            window._rt_fbo.use()
         _activate_default_camera(window)
         bloom.render()
     else:
@@ -597,7 +600,7 @@ class SettingsView(arcade.View):
             self.modal_title.draw()
             self.modal_sub.draw()
             self.modal_input_lbl.draw()
-            _end_frame(self.window)
+        _end_frame(self.window)
 
     def on_text(self, text: str):
         if self.naming_player is None:
@@ -1406,17 +1409,23 @@ class FightView(arcade.View):
     @property
     def p2(self) -> Fighter:
         return self.fighters[1]
-
+    
     def _sync_camera_viewports(self, virtual_capture: bool = False):
-        if self.window is None:
-            return
-        if virtual_capture:
-            vp = arcade.LBWH(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT)
-        elif hasattr(self.window, "get_active_viewport"):
-            vp = self.window.get_active_viewport()
-        else:
-            fb_w, fb_h = self.window.get_framebuffer_size()
-            vp = getattr(self.window, "viewport_rect", arcade.LBWH(0, 0, fb_w, fb_h))
+            if self.window is None:
+                return
+            ratio = getattr(self.window, "get_pixel_ratio", lambda: 1.0)() or 1.0
+            if virtual_capture:
+                rw, rh = getattr(self.window, "_rt_size", (WINDOW_WIDTH, WINDOW_HEIGHT))
+                vp = arcade.LBWH(0, 0, rw / ratio, rh / ratio)
+            elif hasattr(self.window, "get_active_viewport"):
+                raw = self.window.get_active_viewport()
+                vp = arcade.LBWH(raw.left / ratio, raw.bottom / ratio, raw.width / ratio, raw.height / ratio)
+            else:
+                fb_w, fb_h = self.window.get_framebuffer_size()
+                vp = arcade.LBWH(0, 0, fb_w / ratio, fb_h / ratio)
+
+            self.world_camera.viewport = vp
+            self.gui_camera.viewport = vp
 
     def _clear_fighter_inputs(self):
         for f in self.fighters:
@@ -2027,6 +2036,7 @@ class FightView(arcade.View):
 
     def on_draw(self):
         self.clear()
+        _begin_frame(self.window)
         cam_bounds = self._get_camera_world_bounds()
         bloom = get_bloom_renderer(self.window) if getattr(SETTINGS, "bloom_enabled", True) else None
 
@@ -2034,6 +2044,8 @@ class FightView(arcade.View):
             self._sync_camera_viewports(virtual_capture=True)
             with bloom.capture():
                 self._draw_world_pass(cam_bounds)
+            if getattr(self.window, "_capturing_rt", False) and getattr(self.window, "_rt_fbo", None) is not None:
+                self.window._rt_fbo.use()
             self._sync_camera_viewports(virtual_capture=False)
             with self.gui_camera.activate():
                 bloom.render()
@@ -2055,6 +2067,7 @@ class FightView(arcade.View):
                 self.game_over_title, self.game_over_sub,
                 self.match_time, cam_bounds,
             )
+        _end_frame(self.window)
 
     def _draw_player_tags(self, cam_bounds: tuple[float, float, float, float]):
         cam_left, cam_right, cam_bottom, cam_top = cam_bounds
