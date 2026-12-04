@@ -43,6 +43,15 @@ def _activate_default_camera(window: arcade.Window):
         window.sync_default_camera()
     window.default_camera.use()
 
+def _begin_frame(window: arcade.Window):
+    if hasattr(window, "begin_scene_capture"):
+        window.begin_scene_capture()
+
+
+def _end_frame(window: arcade.Window):
+    if hasattr(window, "end_scene_capture"):
+        window.end_scene_capture()
+
 
 def _draw_stage_with_optional_bloom(window: arcade.Window, stage: HolidayStage):
     """Renders the winter stage backdrop/foreground with Bloom when enabled, preserving letterbox viewport."""
@@ -130,6 +139,7 @@ class TitleView(arcade.View):
 
     def on_draw(self):
         self.clear()
+        _begin_frame(self.window)
         _draw_stage_with_optional_bloom(self.window, self.stage)
         self.title_lbl.draw()
         self.sub_lbl.draw()
@@ -141,6 +151,7 @@ class TitleView(arcade.View):
         for lbl in self.option_lbls:
             lbl.draw()
         self.hint_lbl.draw()
+        _end_frame(self.window)
 
     def on_key_press(self, key: int, modifiers: int):
         if key in (arcade.key.UP, arcade.key.W):
@@ -434,6 +445,8 @@ class SettingsView(arcade.View):
         if self.return_view is not None:
             if hasattr(self.return_view, "hud"):
                 self.return_view.hud.refresh_control_labels()
+            if hasattr(self.return_view, "_sync_camera_viewports"):
+                self.return_view._sync_camera_viewports()
             self.window.show_view(self.return_view)
         else:
             self.window.show_view(TitleView())
@@ -446,6 +459,7 @@ class SettingsView(arcade.View):
 
     def on_draw(self):
         self.clear()
+        _begin_frame(self.window)
         _draw_stage_with_optional_bloom(self.window, self.stage)
 
         self.header.draw()
@@ -583,6 +597,7 @@ class SettingsView(arcade.View):
             self.modal_title.draw()
             self.modal_sub.draw()
             self.modal_input_lbl.draw()
+            _end_frame(self.window)
 
     def on_text(self, text: str):
         if self.naming_player is None:
@@ -1025,6 +1040,7 @@ class CharacterSelectView(arcade.View):
 
     def on_draw(self):
         self.clear()
+        _begin_frame(self.window)
         _draw_stage_with_optional_bloom(self.window, self.stage)
 
         # Top-left Back button
@@ -1100,6 +1116,7 @@ class CharacterSelectView(arcade.View):
             self.ready_banner.draw()
 
         self.footer.draw()
+        _end_frame(self.window)
 
     def _draw_player_panel(
         self, box, ready_box, preset_box, ped_box,
@@ -1339,11 +1356,13 @@ class LobbyView(arcade.View):
 
     def on_draw(self):
         self.clear()
+        _begin_frame(self.window)
         _draw_stage_with_optional_bloom(self.window, self.stage)
         self.title_lbl.draw()
         self.count_lbl.draw()
         self.status_lbl.draw()
         self.hint_lbl.draw()
+        _end_frame(self.window)
 
     def on_key_press(self, key: int, modifiers: int):
         net = getattr(self.window, "net", None)
@@ -1393,19 +1412,11 @@ class FightView(arcade.View):
             return
         if virtual_capture:
             vp = arcade.LBWH(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT)
+        elif hasattr(self.window, "get_active_viewport"):
+            vp = self.window.get_active_viewport()
         else:
-            vp = getattr(self.window, "viewport_rect", arcade.LBWH(0, 0, self.window.width, self.window.height))
-        proj = arcade.LRBT(
-            -WINDOW_WIDTH * 0.5, WINDOW_WIDTH * 0.5,
-            -WINDOW_HEIGHT * 0.5, WINDOW_HEIGHT * 0.5,
-        )
-
-        self.gui_camera.viewport = vp
-        self.gui_camera.projection = proj
-        self.gui_camera.position = (WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.5)
-
-        self.world_camera.viewport = vp
-        self.world_camera.projection = proj
+            fb_w, fb_h = self.window.get_framebuffer_size()
+            vp = getattr(self.window, "viewport_rect", arcade.LBWH(0, 0, fb_w, fb_h))
 
     def _clear_fighter_inputs(self):
         for f in self.fighters:

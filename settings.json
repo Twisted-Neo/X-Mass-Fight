@@ -1,10 +1,10 @@
 {
-  "display_mode": "borderless",
+  "display_mode": "fullscreen",
   "resolution": [
     1920,
     1080
   ],
-  "bloom_enabled": true,
+  "bloom_enabled": false,
   "p1_preset": "Custom",
   "p2_preset": "Custom",
   "p1_controls": {
