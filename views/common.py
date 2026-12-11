@@ -1,5 +1,10 @@
 import arcade
-from config import COLOR_GOLD
+
+from config import COLOR_GOLD, WINDOW_WIDTH, WINDOW_HEIGHT
+from settings import SETTINGS
+from bloom import get_bloom_renderer
+from stage import HolidayStage
+
 
 def _begin_frame(window: arcade.Window):
     if hasattr(window, "begin_scene_capture"):
@@ -9,6 +14,13 @@ def _begin_frame(window: arcade.Window):
 def _end_frame(window: arcade.Window):
     if hasattr(window, "end_scene_capture"):
         window.end_scene_capture()
+
+
+def _activate_default_camera(window: arcade.Window):
+    """Resets the camera to the standard 1920x1080 virtual canvas."""
+    if hasattr(window, "sync_default_camera"):
+        window.sync_default_camera()
+    window.default_camera.use()
 
 
 def _draw_stage_with_optional_bloom(window: arcade.Window, stage: HolidayStage):

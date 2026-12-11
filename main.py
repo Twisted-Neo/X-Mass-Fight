@@ -15,13 +15,13 @@ if sys.platform == "win32":
 import arcade
 
 from config import WINDOW_HEIGHT, WINDOW_TITLE, WINDOW_WIDTH
-from network import P2PNode
+from online_client import OnlineClient
 from settings import SETTINGS
-from views.views import LobbyView, TitleView
+from views import OnlineLobbyView, TitleView
 
 
 class XMassFightWindow(arcade.Window):
-    def __init__(self, net_node: P2PNode | None = None):
+    def __init__(self, net_node: OnlineClient | None = None):
         init_w, init_h = SETTINGS.resolution
         super().__init__(
             init_w, init_h, WINDOW_TITLE,
@@ -59,7 +59,8 @@ class XMassFightWindow(arcade.Window):
             return
         self._rt_size = (rw, rh)
         self._rt_tex = self.ctx.texture((rw, rh), components=4)
-        self._rt_tex.filter = (self.ctx.LINEAR, self.ctx.LINEAR)
+        # Use LINEAR for smooth upscaling or NEAREST for sharp pixel-art scaling
+        self._rt_tex.filter = (self.ctx.NEAREST, self.ctx.NEAREST)
         self._rt_fbo = self.ctx.framebuffer(color_attachments=[self._rt_tex])
 
     def get_active_viewport(self) -> arcade.Viewport:
@@ -67,16 +68,6 @@ class XMassFightWindow(arcade.Window):
             return arcade.LBWH(0, 0, self._rt_size[0], self._rt_size[1])
         return self.viewport_rect
     
-    def _ensure_render_target(self):
-        rw, rh = self._target_render_resolution()
-        if self._rt_fbo is not None and self._rt_size == (rw, rh):
-            return
-        self._rt_size = (rw, rh)
-        self._rt_tex = self.ctx.texture((rw, rh), components=4)
-        # Use LINEAR for smooth upscaling or NEAREST for sharp pixel-art scaling
-        self._rt_tex.filter = (self.ctx.NEAREST, self.ctx.NEAREST)
-        self._rt_fbo = self.ctx.framebuffer(color_attachments=[self._rt_tex])
-
     def begin_scene_capture(self):
         """Routes view rendering into the offscreen FBO matching SETTINGS.resolution."""
         self._ensure_render_target()
@@ -119,7 +110,6 @@ class XMassFightWindow(arcade.Window):
         self.ctx.viewport = (int(vp.left), int(vp.bottom), int(vp.width), int(vp.height))
         self.ctx.projection_2d = (0.0, float(WINDOW_WIDTH), 0.0, float(WINDOW_HEIGHT))
     
-
         if not hasattr(self, "_rt_quad"):
             self._rt_quad = arcade.gl.geometry.quad_2d_fs()
             self._rt_prog = self.ctx.program(
@@ -144,7 +134,6 @@ class XMassFightWindow(arcade.Window):
                 """,
             )
 
-   
     def _current_render_key(self, fb_w: int, fb_h: int):
         return (fb_w, fb_h, SETTINGS.display_mode, SETTINGS.resolution)
 
@@ -161,7 +150,6 @@ class XMassFightWindow(arcade.Window):
         vy = ((fy - vp.bottom) / max(1.0, vp.height)) * WINDOW_HEIGHT
         return vx, vy
 
-   
     def update_viewport(self, fb_w: int, fb_h: int):
         """Fills the physical window/monitor while preserving 16:9 aspect ratio."""
         self._last_fb_size = (fb_w, fb_h)
@@ -195,19 +183,18 @@ class XMassFightWindow(arcade.Window):
 
 
 def main():
+    # The old P2P command-line arguments (host/join) are no longer used.
+    # You will now connect to matches using the OnlineMenuView inside the game.
     net_node = None
-    if len(sys.argv) >= 3:
-        mode = sys.argv[1].lower()
-        local_port = int(sys.argv[2])
-        if mode == "host":
-            net_node = P2PNode(local_port=local_port, is_host=True, max_players=2)
-        elif mode == "join" and len(sys.argv) >= 5:
-            host_ip = sys.argv[3]
-            host_port = int(sys.argv[4])
-            net_node = P2PNode(local_port=local_port, is_host=False, host_addr=(host_ip, host_port))
-
+    
     window = XMassFightWindow(net_node=net_node)
-    window.show_view(LobbyView() if net_node is not None else TitleView())
+    
+    # Launch TitleView. If a network connection is active, route to OnlineLobbyView.
+    if net_node is not None:
+        window.show_view(OnlineLobbyView())
+    else:
+        window.show_view(TitleView())
+        
     arcade.run()
 
 

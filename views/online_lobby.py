@@ -8,7 +8,8 @@ from config import (
     WINDOW_HEIGHT,
     WINDOW_WIDTH,
 )
-from fighters import CHARACTER_ROSTER, get_fighter_animations  # match your existing import
+from characters import CHARACTER_ROSTER
+from assets import get_fighter_animations
 from online_client import OnlineClient
 from stage import HolidayStage  # match your existing import
 

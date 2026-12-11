@@ -14,11 +14,11 @@ from .common import (
     _begin_frame,
     _end_frame,
     _to_virtual,
-    get_bloom_renderer,
 )
-# TODO: adjust these import paths to match your project layout
-from .. import config
-from ..constants import (
+from bloom import get_bloom_renderer
+
+import config
+from config import (
     WINDOW_WIDTH, WINDOW_HEIGHT, MAX_FRAME_TIME,
     CAMERA_Y_BIAS, CAMERA_PADDING_X, CAMERA_PADDING_Y,
     CAMERA_MIN_ZOOM, CAMERA_MAX_ZOOM, CAMERA_LERP_SPEED,
@@ -33,12 +33,12 @@ from ..constants import (
     COLOR_HIT_FLASH, COLOR_SHIELD, COLOR_SHIELD_RIM,
     COLOR_HURTBOX_DEBUG, COLOR_HITBOX_DEBUG,
 )
-from ..game_settings import SETTINGS
-from ..characters import CHARACTER_ROSTER
-from ..fighter import Fighter
-from ..hud import MatchHUD
-from ..effects import EffectSystem
-from ..stage import HolidayStage
+from settings import SETTINGS
+from characters import CHARACTER_ROSTER
+from fighter import Fighter
+from hud import MatchHUD
+from effects import EffectSystem
+from stage import HolidayStage
 
 
 # Moved out of views.py — only FightView uses these

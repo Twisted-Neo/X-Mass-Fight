@@ -9,17 +9,16 @@ from .common import (
     _in_box,
     _draw_stage_with_optional_bloom,
 )
-# TODO: adjust these to match your project layout
-from ..constants import (
+
+from config import (
     WINDOW_WIDTH, WINDOW_HEIGHT, MAX_FRAME_TIME,
     COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_DIM,
     COLOR_HUD_BG, COLOR_HUD_P1, COLOR_HUD_P2,
 )
-from ..game_settings import SETTINGS
-from ..controls import key_name
-from ..characters import CHARACTER_ROSTER
-from ..animations import get_fighter_animations
-from ..stage import HolidayStage
+from settings import SETTINGS, key_name
+from characters import CHARACTER_ROSTER
+from assets import get_fighter_animations  # Adjust if this is in characters.py
+from stage import HolidayStage
 
 
 class CharacterSelectView(arcade.View):

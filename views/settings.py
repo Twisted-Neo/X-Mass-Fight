@@ -9,18 +9,17 @@ from .common import (
     _in_box,
     _draw_stage_with_optional_bloom,
 )
-# TODO: adjust these to match your project layout
-from ..constants import (
+
+from config import (
     WINDOW_WIDTH, WINDOW_HEIGHT, MAX_FRAME_TIME,
     COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_DIM,
     COLOR_HUD_BG, COLOR_HUD_P1, COLOR_HUD_P2,
 )
-from ..game_settings import (
+from settings import (
     SETTINGS, ACTION_SPECS, DISPLAY_MODES,
-    MAX_PRESET_NAME_LEN, get_available_resolutions,
+    MAX_PRESET_NAME_LEN, get_available_resolutions, key_name
 )
-from ..controls import key_name
-from ..stage import HolidayStage
+from stage import HolidayStage
 
 
 class SettingsView(arcade.View):
