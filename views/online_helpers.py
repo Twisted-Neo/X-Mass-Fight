@@ -1,7 +1,8 @@
 import config
 from online_client import OnlineClient
 
-DEFAULT_ONLINE_SERVER_URL = "ws://localhost:8765"
+# Changed to your Render URL using wss:// for secure WebSockets
+DEFAULT_ONLINE_SERVER_URL = "wss://xmass-fight-server.onrender.com"
 ONLINE_TIMEOUT_SECONDS = 6.0
 ROOM_REFRESH_INTERVAL = 3.5
 
