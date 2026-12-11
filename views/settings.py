@@ -1,179 +1,25 @@
-"""Arcade 3.x Views: TitleView, SettingsView, CharacterSelectView, ControlsView, and FightView."""
+"""SettingsView — display mode, resolution, bloom, keybinds, and preset management."""
 
-import math
-import random
 import arcade
 
-import config
-from assets import get_fighter_animations
-from bloom import get_bloom_renderer
-from characters import CHARACTER_ROSTER
-from config import (
-    ATTACK_REACH, BASE_KNOCKBACK_X, BASE_KNOCKBACK_Y, BOTTOM_BLAST_ZONE,
-    CAMERA_LERP_SPEED, CAMERA_MAX_ZOOM, CAMERA_MIN_ZOOM,
-    CAMERA_PADDING_X, CAMERA_PADDING_Y, CAMERA_Y_BIAS,
-    COLOR_GOLD, COLOR_HITBOX_DEBUG, COLOR_HIT_FLASH, COLOR_HUD_BG,
-    COLOR_HUD_P1, COLOR_HUD_P2, COLOR_HURTBOX_DEBUG, COLOR_SHIELD, COLOR_SHIELD_RIM,
-    COLOR_TEXT, COLOR_TEXT_DIM, EXTREME_LAUNCH_KO_SPEED,
-    FIGHTER_HURTBOX_H, FIGHTER_HURTBOX_W,
-    GAME_SET_DELAY_FRAMES, HITSTOP_FRAMES, HITSTUN_BASE, HIT_FLASH_FRAMES,
-    IMPACT_FREEZE_FRAMES, INVINCIBLE_HIT_FRAMES,
-    KNOCKBACK_DAMAGE_SCALE, KO_RESPAWN_DELAY_FRAMES, LAUNCH_SPEED_THRESHOLD,
-    MAX_CHARGE_FRAMES, MAX_FRAME_TIME, MAX_STEPS_PER_FRAME, PHYSICS_STEP,
-    SIDE_BLAST_ZONE, SIDE_COMBO_KB_MULT, TOP_BLAST_ZONE,
-    WINDOW_HEIGHT, WINDOW_WIDTH, PLAYER_COLORS
+from .common import (
+    _begin_frame,
+    _end_frame,
+    _to_virtual,
+    _in_box,
+    _draw_stage_with_optional_bloom,
 )
-from effects import EffectSystem
-from fighter import Fighter
-from hud import MatchHUD
+
+from config import (
+    WINDOW_WIDTH, WINDOW_HEIGHT, MAX_FRAME_TIME,
+    COLOR_GOLD, COLOR_TEXT, COLOR_TEXT_DIM,
+    COLOR_HUD_BG, COLOR_HUD_P1, COLOR_HUD_P2,
+)
 from settings import (
-    ACTION_SPECS, DISPLAY_MODES, MAX_PRESET_NAME_LEN, SETTINGS,
-    get_available_resolutions, key_name,
+    SETTINGS, ACTION_SPECS, DISPLAY_MODES,
+    MAX_PRESET_NAME_LEN, get_available_resolutions, key_name
 )
 from stage import HolidayStage
-
-PLAY_AREA_MIN_X = 0.0
-PLAY_AREA_MAX_X = float(WINDOW_WIDTH)
-PLAY_AREA_MIN_Y = 0.0
-PLAY_AREA_MAX_Y = float(WINDOW_HEIGHT)
-
-
-def _activate_default_camera(window: arcade.Window):
-    if hasattr(window, "sync_default_camera"):
-        window.sync_default_camera()
-    else:
-        window.default_camera.use()
-
-
-def _draw_stage_with_optional_bloom(window: arcade.Window, stage: HolidayStage):
-    """Renders the winter stage backdrop/foreground with Bloom when enabled, preserving letterbox viewport."""
-    bloom = get_bloom_renderer(window) if getattr(SETTINGS, "bloom_enabled", True) else None
-    if bloom and bloom.available:
-        window.default_camera.viewport = arcade.LBWH(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT)
-        window.default_camera.projection = arcade.LRBT(
-            -WINDOW_WIDTH * 0.5, WINDOW_WIDTH * 0.5,
-            -WINDOW_HEIGHT * 0.5, WINDOW_HEIGHT * 0.5,
-        )
-        window.default_camera.position = (WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.5)
-        window.default_camera.use()
-        with bloom.capture():
-            stage.draw_backdrop()
-            stage.draw_foreground()
-        if getattr(window, "_capturing_rt", False) and getattr(window, "_rt_fbo", None) is not None:
-            window._rt_fbo.use()
-        _activate_default_camera(window)
-        bloom.render()
-    else:
-        _activate_default_camera(window)
-        stage.draw_backdrop()
-        stage.draw_foreground()
-
-
-def _to_virtual(window: arcade.Window, x: float, y: float) -> tuple[float, float]:
-    if hasattr(window, "screen_to_virtual"):
-        return window.screen_to_virtual(x, y)
-    return (
-        x * (WINDOW_WIDTH / max(1, window.width)),
-        y * (WINDOW_HEIGHT / max(1, window.height)),
-    )
-
-
-def _in_box(vx: float, vy: float, box: tuple[float, float, float, float]) -> bool:
-    cx, cy, w, h = box
-    return (cx - w * 0.5) <= vx <= (cx + w * 0.5) and (cy - h * 0.5) <= vy <= (cy + h * 0.5)
-
-
-class TitleView(arcade.View):
-    def __init__(self):
-        super().__init__()
-        self.stage = HolidayStage(include_platforms=False, snow_count=130)
-        self.options = ["START BATTLE", "SETTINGS", "QUIT"]
-        self.selected = 0
-
-        self.title_lbl = arcade.Text(
-            "X-MASS-FIGHT", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.70, COLOR_GOLD,
-            font_size=84, anchor_x="center", bold=True,
-        )
-        self.sub_lbl = arcade.Text(
-            "HOLIDAY BRAWL - ULTIMATE EDITION", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.60, COLOR_TEXT,
-            font_size=28, anchor_x="center",
-        )
-        self.hint_lbl = arcade.Text(
-            "Mouse or W/S / Up/Down: Navigate   |   Click or Enter / Space: Select",
-            WINDOW_WIDTH * 0.5, 60, COLOR_TEXT_DIM, font_size=18, anchor_x="center",
-        )
-        self.option_boxes: list[tuple[float, float, float, float]] = []
-        self.option_lbls: list[arcade.Text] = []
-        for i, opt in enumerate(self.options):
-            oy = WINDOW_HEIGHT * 0.43 - i * 64.0
-            self.option_boxes.append((WINDOW_WIDTH * 0.5, oy + 10.0, 480.0, 52.0))
-            self.option_lbls.append(
-                arcade.Text(opt, WINDOW_WIDTH * 0.5, oy, COLOR_TEXT_DIM, 32, anchor_x="center")
-            )
-        self._refresh_menu_labels()
-
-    def _refresh_menu_labels(self):
-        for i, lbl in enumerate(self.option_lbls):
-            active = i == self.selected
-            lbl.text = f"> {self.options[i]} <" if active else self.options[i]
-            lbl.color = COLOR_GOLD if active else COLOR_TEXT_DIM
-            lbl.bold = active
-
-    def _activate_choice(self):
-        choice = self.options[self.selected]
-        if choice == "START BATTLE":
-            self.window.show_view(CharacterSelectView())
-        elif choice == "SETTINGS":
-            self.window.show_view(SettingsView())
-        else:
-            arcade.exit()
-
-    def on_update(self, delta_time: float):
-        self.stage.update(min(delta_time, MAX_FRAME_TIME))
-
-    def on_draw(self):
-        self.clear()
-        _draw_stage_with_optional_bloom(self.window, self.stage)
-        self.title_lbl.draw()
-        self.sub_lbl.draw()
-
-        bx, by, bw, bh = self.option_boxes[self.selected]
-        arcade.draw_rect_filled(arcade.XYWH(bx, by, bw, bh), (255, 215, 75, 26))
-        arcade.draw_rect_outline(arcade.XYWH(bx, by, bw, bh), (255, 215, 75, 140), border_width=2)
-
-        for lbl in self.option_lbls:
-            lbl.draw()
-        self.hint_lbl.draw()
-
-    def on_key_press(self, key: int, modifiers: int):
-        if key in (arcade.key.UP, arcade.key.W):
-            self.selected = (self.selected - 1) % len(self.options)
-            self._refresh_menu_labels()
-        elif key in (arcade.key.DOWN, arcade.key.S):
-            self.selected = (self.selected + 1) % len(self.options)
-            self._refresh_menu_labels()
-        elif key in (arcade.key.ENTER, arcade.key.SPACE):
-            self._activate_choice()
-
-    def on_mouse_motion(self, x: float, y: float, dx: float, dy: float):
-        vx, vy = _to_virtual(self.window, x, y)
-        for i, box in enumerate(self.option_boxes):
-            if _in_box(vx, vy, box):
-                if self.selected != i:
-                    self.selected = i
-                    self._refresh_menu_labels()
-                return
-
-    def on_mouse_press(self, x: float, y: float, button: int, modifiers: int):
-        if button != arcade.MOUSE_BUTTON_LEFT:
-            return
-        vx, vy = _to_virtual(self.window, x, y)
-        for i, box in enumerate(self.option_boxes):
-            if _in_box(vx, vy, box):
-                self.selected = i
-                self._refresh_menu_labels()
-                self._activate_choice()
-                return
 
 
 class SettingsView(arcade.View):
@@ -195,16 +41,15 @@ class SettingsView(arcade.View):
         self.row_back = self.row_reset + 1
 
         self.selected_row = 0
-        self.selected_col = 0        # 0 = P1 column, 1 = P2 column
-        self.preset_action_idx = 0   # 0 = Save New, 1 = Delete
+        self.selected_col = 0
+        self.preset_action_idx = 0
         self.listening = False
 
-        # Preset naming modal state
         self.naming_player: int | None = None
         self.naming_text: str = ""
         self.naming_is_default: bool = False
         self.cursor_timer: float = 0.0
-        self.modal_hover_btn: int | None = None  # 0 = Save, 1 = Cancel
+        self.modal_hover_btn: int | None = None
 
         self.header = arcade.Text(
             "SETTINGS", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT - 68, COLOR_GOLD,
@@ -216,7 +61,6 @@ class SettingsView(arcade.View):
             font_size=16, anchor_x="center",
         )
 
-        # Display & Graphics panel geometry (3 rows: Display Mode, Resolution, Bloom)
         self.disp_box = (WINDOW_WIDTH * 0.5, 862.0, 1560.0, 168.0)
         self.mode_row_box = (WINDOW_WIDTH * 0.5, 890.0, 1520.0, 36.0)
         self.res_row_box = (WINDOW_WIDTH * 0.5, 848.0, 1520.0, 36.0)
@@ -230,13 +74,11 @@ class SettingsView(arcade.View):
         self.lbl_bloom_name = arcade.Text("Bloom Glow", 240.0, 798.0, COLOR_TEXT, 19)
         self.lbl_bloom_val = arcade.Text("", 1680.0, 798.0, COLOR_GOLD, 19, anchor_x="right", bold=True)
 
-        # Controls + Presets panels geometry
         self.p1_box = (WINDOW_WIDTH * 0.295, 456.0, 755.0, 608.0)
         self.p2_box = (WINDOW_WIDTH * 0.705, 456.0, 755.0, 608.0)
         self.lbl_p1_head = arcade.Text("PLAYER 1 CONTROLS", self.p1_box[0], 726.0, COLOR_HUD_P1, 22, anchor_x="center", bold=True)
         self.lbl_p2_head = arcade.Text("PLAYER 2 CONTROLS", self.p2_box[0], 726.0, COLOR_HUD_P2, 22, anchor_x="center", bold=True)
 
-        # Preset selector row
         self.preset_select_y = 680.0
         self.p1_preset_row_box = (self.p1_box[0], self.preset_select_y + 6.0, self.p1_box[2] - 44.0, 36.0)
         self.p2_preset_row_box = (self.p2_box[0], self.preset_select_y + 6.0, self.p2_box[2] - 44.0, 36.0)
@@ -245,7 +87,6 @@ class SettingsView(arcade.View):
         self.lbl_p2_preset_tag = arcade.Text("Preset", self.p2_box[0] - 335.0, self.preset_select_y, COLOR_TEXT_DIM, 18, bold=True)
         self.lbl_p2_preset_val = arcade.Text("", self.p2_box[0] + 335.0, self.preset_select_y, COLOR_GOLD, 18, anchor_x="right", bold=True)
 
-        # Preset save/delete button row
         self.preset_btn_y = 636.0
         self.p1_save_box = (self.p1_box[0] - 115.0, self.preset_btn_y, 220.0, 32.0)
         self.p1_del_box = (self.p1_box[0] + 150.0, self.preset_btn_y, 180.0, 32.0)
@@ -257,7 +98,6 @@ class SettingsView(arcade.View):
         self.lbl_p2_save = arcade.Text("+ SAVE NEW", self.p2_save_box[0], self.preset_btn_y, COLOR_TEXT, 14, anchor_x="center", anchor_y="center", bold=True)
         self.lbl_p2_del = arcade.Text("DELETE", self.p2_del_box[0], self.preset_btn_y, COLOR_TEXT_DIM, 14, anchor_x="center", anchor_y="center", bold=True)
 
-        # Action keybind rows
         self.p1_action_lbls: list[arcade.Text] = []
         self.p1_key_lbls: list[arcade.Text] = []
         self.p2_action_lbls: list[arcade.Text] = []
@@ -272,13 +112,11 @@ class SettingsView(arcade.View):
             self.p2_action_lbls.append(arcade.Text(act_label, self.p2_box[0] - 335.0, ay, COLOR_TEXT, 18))
             self.p2_key_lbls.append(arcade.Text("", self.p2_box[0] + 335.0, ay, COLOR_GOLD, 18, anchor_x="right", bold=True))
 
-        # Bottom action buttons
         self.reset_btn_box = (WINDOW_WIDTH * 0.36, 100.0, 420.0, 48.0)
         self.back_btn_box = (WINDOW_WIDTH * 0.64, 100.0, 420.0, 48.0)
         self.lbl_reset = arcade.Text("RESET TO DEFAULTS", self.reset_btn_box[0], 100.0, COLOR_TEXT, 19, anchor_x="center", anchor_y="center", bold=True)
         self.lbl_back = arcade.Text("SAVE & BACK", self.back_btn_box[0], 100.0, COLOR_TEXT, 19, anchor_x="center", anchor_y="center", bold=True)
 
-        # Modal text-entry geometry & labels
         mx, my = WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.5
         self.modal_box = (mx, my, 760.0, 310.0)
         self.modal_save_box = (mx - 125.0, my - 92.0, 210.0, 44.0)
@@ -298,6 +136,7 @@ class SettingsView(arcade.View):
         )
         self._refresh_labels()
 
+    # ---------- helpers ----------
     def _open_save_modal(self, player_num: int):
         self.naming_player = player_num
         self.modal_hover_btn = None
@@ -437,10 +276,15 @@ class SettingsView(arcade.View):
         if self.return_view is not None:
             if hasattr(self.return_view, "hud"):
                 self.return_view.hud.refresh_control_labels()
+            if hasattr(self.return_view, "_sync_camera_viewports"):
+                self.return_view._sync_camera_viewports()
             self.window.show_view(self.return_view)
         else:
+            # Lazy import to avoid a circular dependency with views.title
+            from .title import TitleView
             self.window.show_view(TitleView())
 
+    # ---------- lifecycle ----------
     def on_update(self, delta_time: float):
         dt = min(delta_time, MAX_FRAME_TIME)
         self.stage.update(dt)
@@ -449,6 +293,7 @@ class SettingsView(arcade.View):
 
     def on_draw(self):
         self.clear()
+        _begin_frame(self.window)
         _draw_stage_with_optional_bloom(self.window, self.stage)
 
         self.header.draw()
@@ -586,8 +431,10 @@ class SettingsView(arcade.View):
             self.modal_title.draw()
             self.modal_sub.draw()
             self.modal_input_lbl.draw()
-            _end_frame(self.window)
+            
+        _end_frame(self.window)
 
+    # ---------- input ----------
     def on_text(self, text: str):
         if self.naming_player is None:
             return
@@ -865,503 +712,3 @@ class SettingsView(arcade.View):
         if _in_box(vx, vy, self.back_btn_box):
             self.selected_row = self.row_back
             self._go_back()
-
-
-class CharacterSelectView(arcade.View):
-    """2-Player Smash-style character selection screen with full mouse and keyboard support."""
-
-    def __init__(self, p1_index: int = 0, p2_index: int = 1):
-        super().__init__()
-        self.stage = HolidayStage(include_platforms=False, snow_count=110)
-        self.roster = CHARACTER_ROSTER
-        self.count = len(self.roster)
-
-        self.p1_idx = p1_index % self.count
-        self.p2_idx = p2_index % self.count
-        self.p1_ready = False
-        self.p2_ready = False
-        self.launch_countdown = -1.0
-
-        self.hovered_card: int | None = None
-        self.hovered_element: str | None = None
-
-        self.back_btn_box = (135.0, WINDOW_HEIGHT - 62.0, 200.0, 44.0)
-        self.lbl_back_btn = arcade.Text(
-            "< MAIN MENU", self.back_btn_box[0], self.back_btn_box[1], COLOR_TEXT,
-            font_size=16, anchor_x="center", anchor_y="center", bold=True,
-        )
-
-        self.header = arcade.Text(
-            "CHOOSE YOUR FIGHTER", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT - 95, COLOR_GOLD,
-            font_size=54, anchor_x="center", bold=True,
-        )
-        self.sub_header = arcade.Text(
-            "All fighters share the exact same character hurtbox — each wields unique weapon hitboxes!",
-            WINDOW_WIDTH * 0.5, WINDOW_HEIGHT - 142, COLOR_TEXT_DIM,
-            font_size=18, anchor_x="center",
-        )
-
-        card_w = min(310.0, (WINDOW_WIDTH - 240.0) / max(1, self.count) - 28.0)
-        card_h = 250.0
-        total_w = self.count * card_w + (self.count - 1) * 28.0
-        start_x = (WINDOW_WIDTH - total_w) * 0.5 + card_w * 0.5
-        card_y = WINDOW_HEIGHT * 0.65
-
-        self.card_boxes = []
-        self.card_name_lbls = []
-        self.card_weapon_lbls = []
-        self.roster_sprites = arcade.SpriteList()
-        self.roster_anims = []
-        self.anim_timer = 0.0
-        self.anim_frame = 0
-
-        for i, spec in enumerate(self.roster):
-            cx = start_x + i * (card_w + 28.0)
-            self.card_boxes.append((cx, card_y, card_w, card_h))
-
-            anims = get_fighter_animations(spec.char_id)["RIGHT"]["IDLE"]
-            self.roster_anims.append(anims)
-            sp = arcade.Sprite(anims[0])
-            sp.scale = (spec.visual_height * 1.45) / max(1, anims[0].height)
-            sp.center_x = cx
-            sp.bottom = card_y - 36.0
-            self.roster_sprites.append(sp)
-
-            self.card_name_lbls.append(
-                arcade.Text(spec.display_name, cx, card_y - 78.0, COLOR_TEXT, 22, anchor_x="center", bold=True)
-            )
-            self.card_weapon_lbls.append(
-                arcade.Text(spec.weapon_name, cx, card_y - 104.0, COLOR_GOLD, 14, anchor_x="center")
-            )
-
-        panel_w, panel_h = 760.0, 290.0
-        panel_y = 235.0
-        self.p1_panel = (WINDOW_WIDTH * 0.28, panel_y, panel_w, panel_h)
-        self.p2_panel = (WINDOW_WIDTH * 0.72, panel_y, panel_w, panel_h)
-
-        self.p1_ready_box = (self.p1_panel[0] + panel_w * 0.5 - 125.0, panel_y + panel_h * 0.5 - 28.0, 196.0, 34.0)
-        self.p2_ready_box = (self.p2_panel[0] + panel_w * 0.5 - 125.0, panel_y + panel_h * 0.5 - 28.0, 196.0, 34.0)
-        self.p1_preset_box = (self.p1_panel[0], panel_y - panel_h * 0.5 + 53.0, panel_w - 48.0, 28.0)
-        self.p2_preset_box = (self.p2_panel[0], panel_y - panel_h * 0.5 + 53.0, panel_w - 48.0, 28.0)
-        self.p1_ped_box = (self.p1_panel[0] - panel_w * 0.5 + 95.0, panel_y + 6.0, 132.0, 156.0)
-        self.p2_ped_box = (self.p2_panel[0] - panel_w * 0.5 + 95.0, panel_y + 6.0, 132.0, 156.0)
-
-        self.p1_preview = arcade.SpriteList()
-        self.p2_preview = arcade.SpriteList()
-        self.p1_sp = arcade.Sprite(self.roster_anims[self.p1_idx][0])
-        self.p2_sp = arcade.Sprite(get_fighter_animations(self.roster[self.p2_idx].char_id)["LEFT"]["IDLE"][0])
-        self.p1_preview.append(self.p1_sp)
-        self.p2_preview.append(self.p2_sp)
-
-        self.p1_texts = self._create_panel_texts(self.p1_panel, self.p1_ready_box, "PLAYER 1", COLOR_HUD_P1)
-        self.p2_texts = self._create_panel_texts(self.p2_panel, self.p2_ready_box, "PLAYER 2", COLOR_HUD_P2)
-        self._refresh_panel_control_hints()
-
-        self.p1_badge_lbl = arcade.Text("P1", 0, 0, (255, 255, 255, 255), 13, anchor_x="center", anchor_y="center", bold=True)
-        self.p2_badge_lbl = arcade.Text("P2", 0, 0, (15, 20, 30, 255), 13, anchor_x="center", anchor_y="center", bold=True)
-
-        self.ready_btn_box = (WINDOW_WIDTH * 0.5, 455.0, 560.0, 48.0)
-        self.ready_banner = arcade.Text(
-            "CLICK HERE OR PRESS ENTER TO START BATTLE!",
-            WINDOW_WIDTH * 0.5, 455.0, COLOR_GOLD, font_size=22, anchor_x="center", anchor_y="center", bold=True,
-        )
-        self.footer = arcade.Text(
-            "Left-Click Card: P1  |  Right-Click Card: P2  |  Click LOCK IN to ready up  |  Click Preset bar to switch controls",
-            WINDOW_WIDTH * 0.5, 42, COLOR_TEXT_DIM, font_size=16, anchor_x="center",
-        )
-
-    def _create_panel_texts(self, box: tuple, ready_box: tuple, player_label: str, accent: tuple) -> dict:
-        cx, cy, w, h = box
-        left = cx - w * 0.5 + 28.0
-        top = cy + h * 0.5 - 32.0
-        return {
-            "header": arcade.Text(player_label, left, top, accent, 20, bold=True),
-            "status": arcade.Text("LOCK IN", ready_box[0], ready_box[1], COLOR_TEXT, 14, anchor_x="center", anchor_y="center", bold=True),
-            "char": arcade.Text("", left + 155.0, top - 40.0, COLOR_TEXT, 28, bold=True),
-            "title": arcade.Text("", left + 155.0, top - 66.0, COLOR_GOLD, 15),
-            "desc": arcade.Text("", left + 155.0, top - 104.0, COLOR_TEXT_DIM, 13, multiline=True, width=int(w - 210)),
-            "stats": arcade.Text("", left + 155.0, top - 154.0, COLOR_TEXT, 14, bold=True),
-            "preset": arcade.Text("", cx, cy - h * 0.5 + 48.0, (130, 225, 255, 255), 14, anchor_x="center", bold=True),
-            "hint": arcade.Text("", cx, cy - h * 0.5 + 18.0, COLOR_TEXT_DIM, 13, anchor_x="center"),
-        }
-
-    def _refresh_panel_control_hints(self):
-        c1 = SETTINGS.p1_controls
-        c2 = SETTINGS.p2_controls
-        self.p1_texts["preset"].text = f"Control Preset: < {SETTINGS.p1_preset} >  [{key_name(c1['heavy'])}: Switch]"
-        self.p2_texts["preset"].text = f"Control Preset: < {SETTINGS.p2_preset} >  [{key_name(c2['heavy'])}: Switch]"
-        self.p1_texts["hint"].text = (
-            f"{key_name(c1['left'])}/{key_name(c1['right'])}: Select  |  "
-            f"{key_name(c1['attack'])} / {key_name(c1['jump'])}: Lock In  |  {key_name(c1['shield'])}: Back"
-        )
-        self.p2_texts["hint"].text = (
-            f"{key_name(c2['left'])}/{key_name(c2['right'])}: Select  |  "
-            f"{key_name(c2['attack'])} / {key_name(c2['jump'])}: Lock In  |  {key_name(c2['shield'])}: Back"
-        )
-
-    def on_update(self, delta_time: float):
-        dt = min(delta_time, MAX_FRAME_TIME)
-        self.stage.update(dt)
-
-        self.anim_timer += dt
-        if self.anim_timer >= 0.10:
-            self.anim_timer -= 0.10
-            self.anim_frame += 1
-
-        for i, sp in enumerate(self.roster_sprites):
-            frames = self.roster_anims[i]
-            sp.texture = frames[self.anim_frame % len(frames)]
-
-        if self.p1_ready and self.p2_ready:
-            if self.launch_countdown < 0:
-                self.launch_countdown = 0.85
-            else:
-                self.launch_countdown -= dt
-                if self.launch_countdown <= 0:
-                    self._start_match()
-        else:
-            self.launch_countdown = -1.0
-
-    def _start_match(self):
-        p1_id = self.roster[self.p1_idx].char_id
-        p2_id = self.roster[self.p2_idx].char_id
-        self.window.show_view(FightView(p1_char_id=p1_id, p2_char_id=p2_id))
-
-    def on_draw(self):
-        self.clear()
-        _draw_stage_with_optional_bloom(self.window, self.stage)
-
-        # Top-left Back button
-        bx, by, bw, bh = self.back_btn_box
-        back_hov = self.hovered_element == "back"
-        arcade.draw_rect_filled(arcade.XYWH(bx, by, bw, bh), (42, 48, 76, 235) if back_hov else COLOR_HUD_BG)
-        arcade.draw_rect_outline(arcade.XYWH(bx, by, bw, bh), COLOR_GOLD if back_hov else (95, 115, 155, 220), border_width=2.5 if back_hov else 2)
-        self.lbl_back_btn.color = COLOR_GOLD if back_hov else COLOR_TEXT
-        self.lbl_back_btn.draw()
-
-        self.header.draw()
-        self.sub_header.draw()
-
-        for i, (cx, cy, cw, ch) in enumerate(self.card_boxes):
-            is_hov = self.hovered_card == i
-            arcade.draw_rect_filled(arcade.XYWH(cx, cy, cw, ch), (28, 34, 58, 235) if is_hov else COLOR_HUD_BG)
-            arcade.draw_rect_outline(
-                arcade.XYWH(cx, cy, cw, ch),
-                (200, 215, 245, 255) if is_hov else (75, 90, 120, 255),
-                border_width=3 if is_hov else 2,
-            )
-
-            p1_on = i == self.p1_idx
-            p2_on = i == self.p2_idx
-            if p1_on and p2_on:
-                arcade.draw_rect_outline(arcade.XYWH(cx, cy, cw + 8, ch + 8), COLOR_HUD_P1, border_width=4)
-                arcade.draw_rect_outline(arcade.XYWH(cx, cy, cw + 16, ch + 16), COLOR_HUD_P2, border_width=3)
-            elif p1_on:
-                arcade.draw_rect_outline(arcade.XYWH(cx, cy, cw + 8, ch + 8), COLOR_HUD_P1, border_width=4)
-            elif p2_on:
-                arcade.draw_rect_outline(arcade.XYWH(cx, cy, cw + 8, ch + 8), COLOR_HUD_P2, border_width=4)
-
-            if p1_on:
-                tag_x = cx - (34 if p2_on else 0)
-                arcade.draw_rect_filled(arcade.XYWH(tag_x, cy + ch * 0.5 + 16, 56, 24), COLOR_HUD_P1)
-                self.p1_badge_lbl.x = tag_x
-                self.p1_badge_lbl.y = cy + ch * 0.5 + 16
-                self.p1_badge_lbl.draw()
-            if p2_on:
-                tag_x = cx + (34 if p1_on else 0)
-                arcade.draw_rect_filled(arcade.XYWH(tag_x, cy + ch * 0.5 + 16, 56, 24), COLOR_HUD_P2)
-                self.p2_badge_lbl.x = tag_x
-                self.p2_badge_lbl.y = cy + ch * 0.5 + 16
-                self.p2_badge_lbl.draw()
-
-            self.card_name_lbls[i].draw()
-            self.card_weapon_lbls[i].draw()
-
-        try:
-            self.roster_sprites.draw(pixelated=True)
-        except TypeError:
-            self.roster_sprites.draw()
-
-        is_mirror = self.p1_idx == self.p2_idx
-        self._draw_player_panel(
-            self.p1_panel, self.p1_ready_box, self.p1_preset_box, self.p1_ped_box,
-            self.roster[self.p1_idx], self.p1_ready,
-            COLOR_HUD_P1, self.p1_texts, self.p1_sp, self.p1_preview,
-            facing="RIGHT", tint_preview=is_mirror, player_num=1,
-        )
-        self._draw_player_panel(
-            self.p2_panel, self.p2_ready_box, self.p2_preset_box, self.p2_ped_box,
-            self.roster[self.p2_idx], self.p2_ready,
-            COLOR_HUD_P2, self.p2_texts, self.p2_sp, self.p2_preview,
-            facing="LEFT", tint_preview=is_mirror, player_num=2,
-        )
-
-        if self.p1_ready and self.p2_ready:
-            rx, ry, rw, rh = self.ready_btn_box
-            start_hov = self.hovered_element == "start"
-            arcade.draw_rect_filled(arcade.XYWH(rx, ry, rw, rh), (55, 68, 45, 245) if start_hov else (32, 42, 34, 235))
-            arcade.draw_rect_outline(arcade.XYWH(rx, ry, rw, rh), COLOR_GOLD, border_width=3.5 if start_hov else 2.5)
-            self.ready_banner.draw()
-
-        self.footer.draw()
-
-    def _draw_player_panel(
-        self, box, ready_box, preset_box, ped_box,
-        spec, is_ready, accent, texts, sp, sp_list,
-        facing: str, tint_preview: bool = False, player_num: int = 1,
-    ):
-        cx, cy, w, h = box
-        arcade.draw_rect_filled(arcade.XYWH(cx, cy, w, h), COLOR_HUD_BG)
-        arcade.draw_rect_outline(arcade.XYWH(cx, cy, w, h), COLOR_GOLD if is_ready else accent, border_width=4)
-
-        ped_x, ped_y, ped_w, ped_h = ped_box
-        ped_hov = self.hovered_element == f"p{player_num}_ped"
-        arcade.draw_rect_filled(arcade.XYWH(ped_x, ped_y, ped_w, ped_h), (30, 38, 64, 235) if ped_hov else (22, 27, 46, 220))
-        arcade.draw_rect_outline(arcade.XYWH(ped_x, ped_y, ped_w, ped_h), COLOR_GOLD if ped_hov else accent, border_width=2)
-
-        rbx, rby, rbw, rbh = ready_box
-        ready_hov = self.hovered_element == f"p{player_num}_ready"
-        r_fill = (55, 68, 44, 240) if is_ready else ((42, 50, 78, 240) if ready_hov else (24, 30, 48, 230))
-        r_rim = COLOR_GOLD if (is_ready or ready_hov) else accent
-        arcade.draw_rect_filled(arcade.XYWH(rbx, rby, rbw, rbh), r_fill)
-        arcade.draw_rect_outline(arcade.XYWH(rbx, rby, rbw, rbh), r_rim, border_width=2.5 if ready_hov else 2)
-
-        px, py, pw, ph = preset_box
-        preset_hov = self.hovered_element == f"p{player_num}_preset"
-        arcade.draw_rect_filled(arcade.XYWH(px, py, pw, ph), (32, 42, 68, 235) if preset_hov else (20, 26, 44, 220))
-        arcade.draw_rect_outline(arcade.XYWH(px, py, pw, ph), COLOR_GOLD if preset_hov else (95, 145, 195, 180), border_width=2 if preset_hov else 1.5)
-
-        frames = get_fighter_animations(spec.char_id)[facing]["IDLE"]
-        tex = frames[self.anim_frame % len(frames)]
-        sp.texture = tex
-        sp.color = accent if tint_preview else (255, 255, 255, 255)
-        sp.scale = (spec.visual_height * 1.48) / max(1, tex.height)
-        sp.center_x = ped_x
-        sp.bottom = ped_y - 62.0
-        try:
-            sp_list.draw(pixelated=True)
-        except TypeError:
-            sp_list.draw()
-
-        texts["status"].text = "READY! (UNDO)" if is_ready else "LOCK IN"
-        texts["status"].color = COLOR_GOLD if (is_ready or ready_hov) else COLOR_TEXT
-        texts["char"].text = spec.display_name
-        texts["title"].text = f"{spec.title}  •  {spec.weapon_name}"
-        texts["desc"].text = spec.summary
-
-        def _bars(val: int) -> str:
-            return "\u25a0" * val + "\u25a1" * (5 - val)
-
-        texts["stats"].text = (
-            f"REACH {_bars(spec.reach_rating)}    "
-            f"POWER {_bars(spec.power_rating)}    "
-            f"SPEED {_bars(spec.speed_rating)}"
-        )
-
-        for lbl in texts.values():
-            lbl.draw()
-
-    def on_key_press(self, key: int, modifiers: int):
-        if key == arcade.key.ESCAPE:
-            self.window.show_view(TitleView())
-            return
-
-        c1 = SETTINGS.p1_controls
-        c2 = SETTINGS.p2_controls
-
-        if not self.p1_ready:
-            if key in (c1["left"], c1["up"]):
-                self.p1_idx = (self.p1_idx - 1) % self.count
-            elif key in (c1["right"], c1["down"]):
-                self.p1_idx = (self.p1_idx + 1) % self.count
-            elif key == c1["heavy"]:
-                SETTINGS.cycle_preset(1, 1)
-                self._refresh_panel_control_hints()
-            elif key in (c1["attack"], c1["jump"]):
-                self.p1_ready = True
-        else:
-            if key == c1["shield"]:
-                self.p1_ready = False
-
-        if not self.p2_ready:
-            if key in (c2["left"], c2["up"]):
-                self.p2_idx = (self.p2_idx - 1) % self.count
-            elif key in (c2["right"], c2["down"]):
-                self.p2_idx = (self.p2_idx + 1) % self.count
-            elif key == c2["heavy"]:
-                SETTINGS.cycle_preset(2, 1)
-                self._refresh_panel_control_hints()
-            elif key in (c2["attack"], c2["jump"]):
-                self.p2_ready = True
-        else:
-            if key == c2["shield"]:
-                self.p2_ready = False
-
-        if key == arcade.key.ENTER:
-            if self.p1_ready and self.p2_ready:
-                self._start_match()
-            elif not self.p1_ready:
-                self.p1_ready = True
-            elif not self.p2_ready:
-                self.p2_ready = True
-
-    def on_mouse_motion(self, x: float, y: float, dx: float, dy: float):
-        vx, vy = _to_virtual(self.window, x, y)
-
-        self.hovered_card = None
-        for i, box in enumerate(self.card_boxes):
-            if _in_box(vx, vy, box):
-                self.hovered_card = i
-                break
-
-        self.hovered_element = None
-        if _in_box(vx, vy, self.back_btn_box):
-            self.hovered_element = "back"
-        elif self.p1_ready and self.p2_ready and _in_box(vx, vy, self.ready_btn_box):
-            self.hovered_element = "start"
-        elif _in_box(vx, vy, self.p1_ready_box):
-            self.hovered_element = "p1_ready"
-        elif _in_box(vx, vy, self.p2_ready_box):
-            self.hovered_element = "p2_ready"
-        elif _in_box(vx, vy, self.p1_preset_box):
-            self.hovered_element = "p1_preset"
-        elif _in_box(vx, vy, self.p2_preset_box):
-            self.hovered_element = "p2_preset"
-        elif _in_box(vx, vy, self.p1_ped_box):
-            self.hovered_element = "p1_ped"
-        elif _in_box(vx, vy, self.p2_ped_box):
-            self.hovered_element = "p2_ped"
-
-    def on_mouse_press(self, x: float, y: float, button: int, modifiers: int):
-        vx, vy = _to_virtual(self.window, x, y)
-
-        if button == arcade.MOUSE_BUTTON_RIGHT:
-            for i, box in enumerate(self.card_boxes):
-                if _in_box(vx, vy, box) and not self.p2_ready:
-                    self.p2_idx = i
-                    return
-            return
-
-        if button != arcade.MOUSE_BUTTON_LEFT:
-            return
-
-        if _in_box(vx, vy, self.back_btn_box):
-            self.window.show_view(TitleView())
-            return
-
-        if self.p1_ready and self.p2_ready and _in_box(vx, vy, self.ready_btn_box):
-            self._start_match()
-            return
-
-        for i, box in enumerate(self.card_boxes):
-            if _in_box(vx, vy, box):
-                if not self.p1_ready:
-                    self.p1_idx = i
-                elif not self.p2_ready:
-                    self.p2_idx = i
-                return
-
-        if _in_box(vx, vy, self.p1_ready_box):
-            self.p1_ready = not self.p1_ready
-            return
-
-        if _in_box(vx, vy, self.p2_ready_box):
-            self.p2_ready = not self.p2_ready
-            return
-
-        if _in_box(vx, vy, self.p1_ped_box) and not self.p1_ready:
-            self.p1_idx = (self.p1_idx + 1) % self.count
-            return
-
-        if _in_box(vx, vy, self.p2_ped_box) and not self.p2_ready:
-            self.p2_idx = (self.p2_idx + 1) % self.count
-            return
-
-        for p_num, p_box, is_ready in (
-            (1, self.p1_preset_box, self.p1_ready),
-            (2, self.p2_preset_box, self.p2_ready),
-        ):
-            if not is_ready and _in_box(vx, vy, p_box):
-                step = -1 if vx < p_box[0] else 1
-                SETTINGS.cycle_preset(p_num, step)
-                self._refresh_panel_control_hints()
-                return
-
-class LobbyView(arcade.View):
-    def __init__(self):
-        super().__init__()
-        self.stage = HolidayStage(include_platforms=False, snow_count=100)
-        self.join_timer = 0.0
-
-        self.title_lbl = arcade.Text(
-            "MULTIPLAYER LOBBY", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.72, COLOR_GOLD,
-            font_size=56, anchor_x="center", bold=True,
-        )
-        self.count_lbl = arcade.Text(
-            "", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.54, COLOR_TEXT,
-            font_size=34, anchor_x="center", bold=True,
-        )
-        self.status_lbl = arcade.Text(
-            "", WINDOW_WIDTH * 0.5, WINDOW_HEIGHT * 0.44, COLOR_TEXT_DIM,
-            font_size=22, anchor_x="center",
-        )
-        self.hint_lbl = arcade.Text(
-            "", WINDOW_WIDTH * 0.5, 65, COLOR_TEXT_DIM,
-            font_size=18, anchor_x="center",
-        )
-
-    def on_update(self, delta_time: float):
-        dt = min(delta_time, MAX_FRAME_TIME)
-        self.stage.update(dt)
-        net = getattr(self.window, "net", None)
-        if net is None:
-            return
-
-        if not net.is_host and net.player_slot is None:
-            self.join_timer += dt
-            if self.join_timer >= 0.25:
-                self.join_timer = 0.0
-                net.send_join_request()
-
-        if not net.is_host and net.match_started:
-            self.window.show_view(FightView(num_players=net.max_players))
-            return
-
-        if net.is_host:
-            self.count_lbl.text = f"MAX PLAYERS:  <  {net.max_players}  >"
-            self.status_lbl.text = f"Players Connected: {net.connected_count} / {net.max_players}"
-            self.hint_lbl.text = (
-                "LEFT/RIGHT: Change Max Players (2-4)   |   ENTER: START MATCH!"
-                if net.is_lobby_full
-                else "LEFT/RIGHT: Change Max Players (2-4)   |   Waiting for players..."
-            )
-        else:
-            slot_txt = f"Assigned Slot: P{net.player_slot}" if net.player_slot else "Connecting to Host..."
-            self.count_lbl.text = slot_txt
-            self.status_lbl.text = f"Lobby Size: {net.max_players} Players"
-            self.hint_lbl.text = "Waiting for Host to start match..."
-
-    def on_draw(self):
-        self.clear()
-        _draw_stage_with_optional_bloom(self.window, self.stage)
-        self.title_lbl.draw()
-        self.count_lbl.draw()
-        self.status_lbl.draw()
-        self.hint_lbl.draw()
-
-    def on_key_press(self, key: int, modifiers: int):
-        net = getattr(self.window, "net", None)
-        if key == arcade.key.ESCAPE:
-            self.window.show_view(TitleView())
-            return
-
-        if net is not None and net.is_host:
-            if key in (arcade.key.LEFT, arcade.key.A):
-                net.set_max_players(net.max_players - 1)
-            elif key in (arcade.key.RIGHT, arcade.key.D):
-                net.set_max_players(net.max_players + 1)
-            elif key in (arcade.key.ENTER, arcade.key.SPACE) and net.is_lobby_full:
-                net.send_start_match()
-                self.window.show_view(FightView(num_players=net.max_players))
-
-

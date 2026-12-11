@@ -1,9 +1,12 @@
 {
-  "display_mode": "borderless",
-  "resolution": [1920, 1080],
+  "display_mode": "fullscreen",
+  "resolution": [
+    1920,
+    1080
+  ],
   "bloom_enabled": true,
-  "p1_preset": "Custom",
-  "p2_preset": "Custom",
+  "p1_preset": "P1 Classic (WASD)",
+  "p2_preset": "P2 Classic (Arrows)",
   "p1_controls": {
     "left": 97,
     "right": 100,

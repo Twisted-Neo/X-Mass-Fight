@@ -308,32 +308,29 @@ class Settings:
         self.save()
 
     def apply_display(self, window: arcade.Window | None):
-        """Applies display mode and window resolution safely to the Arcade window."""
+        """Applies display mode without altering physical window/monitor resolution."""
         if window is None:
             return
         try:
-            if self.display_mode == "borderless":
+            if self.display_mode in ("borderless", "fullscreen"):
                 if not window.fullscreen:
-                    window.set_fullscreen(True)
-            elif self.display_mode == "fullscreen":
-                rw, rh = self.resolution
-                try:
-                    window.set_fullscreen(True, width=rw, height=rh)
-                except TypeError:
                     window.set_fullscreen(True)
             else:
                 if window.fullscreen:
                     window.set_fullscreen(False)
-                rw, rh = self.resolution
-                window.set_size(rw, rh)
-                if hasattr(window, "center_window"):
-                    window.center_window()
-        except Exception:
-            pass
+                    scr = getattr(window, "screen", None)
+                    w = min(1280, int(getattr(scr, "width", 1280))) if scr else 1280
+                    h = min(720, int(getattr(scr, "height", 720))) if scr else 720
+                    window.set_size(w, h)
+                    if hasattr(window, "center_window"):
+                        window.center_window()
+        except Exception as e:
+            print(f"[Settings] Display mode switch failed: {e}")
 
-        if hasattr(window, "sync_default_camera"):
-            window.sync_default_camera()
-
+        if hasattr(window, "update_viewport"):
+            fb_w, fb_h = window.get_framebuffer_size()
+            window.update_viewport(fb_w, fb_h)
+    
     def load(self):
         if not SETTINGS_FILE.exists():
             return
