@@ -1,8 +1,8 @@
 {
-  "display_mode": "fullscreen",
+  "display_mode": "borderless",
   "resolution": [
-    1920,
-    1080
+    1280,
+    720
   ],
   "bloom_enabled": true,
   "p1_preset": "P1 Classic (WASD)",

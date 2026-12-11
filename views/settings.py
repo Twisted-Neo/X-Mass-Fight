@@ -431,7 +431,8 @@ class SettingsView(arcade.View):
             self.modal_title.draw()
             self.modal_sub.draw()
             self.modal_input_lbl.draw()
-            _end_frame(self.window)
+        
+        _end_frame(self.window)
 
     # ---------- input ----------
     def on_text(self, text: str):
