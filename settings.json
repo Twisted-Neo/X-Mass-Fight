@@ -1,17 +1,9 @@
 {
   "display_mode": "borderless",
-  "resolution": [
-    1920,
-    1080
-  ],
+  "resolution": [1920, 1080],
   "bloom_enabled": true,
-<<<<<<< HEAD
-  "p1_preset": "P1 Classic (WASD)",
-  "p2_preset": "P2 Classic (Arrows)",
-=======
   "p1_preset": "Custom",
   "p2_preset": "Custom",
->>>>>>> parent of 95b5d9c (fixing resolution)
   "p1_controls": {
     "left": 97,
     "right": 100,
