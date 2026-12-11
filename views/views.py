@@ -151,7 +151,8 @@ def _get_roster_preview_texture(char_id: str):
 def _activate_default_camera(window: arcade.Window):
     if hasattr(window, "sync_default_camera"):
         window.sync_default_camera()
-    window.default_camera.use()
+    else:
+        window.default_camera.use()
 
 def _begin_frame(window: arcade.Window):
     if hasattr(window, "begin_scene_capture"):
@@ -177,6 +178,8 @@ def _draw_stage_with_optional_bloom(window: arcade.Window, stage: HolidayStage):
         with bloom.capture():
             stage.draw_backdrop()
             stage.draw_foreground()
+        if getattr(window, "_capturing_rt", False) and getattr(window, "_rt_fbo", None) is not None:
+            window._rt_fbo.use()
         _activate_default_camera(window)
         bloom.render()
     else:
@@ -1335,7 +1338,7 @@ class SettingsView(arcade.View):
             self.modal_title.draw()
             self.modal_sub.draw()
             self.modal_input_lbl.draw()
-            _end_frame(self.window)
+        _end_frame(self.window)
 
     def on_text(self, text: str):
         if self.naming_player is None:
@@ -2391,174 +2394,92 @@ class OnlineLobbyView(arcade.View):
         self.clear()
         _begin_frame(self.window)
         _draw_stage_with_optional_bloom(self.window, self.stage)
-
-        # Header strip
-        arcade.draw_rect_filled(
-            arcade.XYWH(WINDOW_WIDTH * 0.5, self.header_y, WINDOW_WIDTH, 76.0),
-            (12, 18, 32, 220),
-        )
-        self.room_title_lbl.text = self.room_name
-        self.room_title_lbl.draw()
-
-        vis_text = "PUBLIC" if self.is_public else "PRIVATE"
-        self.code_lbl.text = f"ROOM CODE: {self.room_code}   |   {vis_text}   |   {len(self.players)}/{self.max_players} PLAYERS"
-        self.code_lbl.draw()
-
-        if self.is_host:
-            self._draw_button(self.vis_toggle_box, self.hovered_key == "vis_toggle")
-            self.vis_lbl.text = "VISIBILITY: PUBLIC" if self.is_public else "VISIBILITY: PRIVATE"
-            self.vis_lbl.color = (115, 235, 155, 255) if self.is_public else COLOR_GOLD
-            self.vis_lbl.draw()
-
-            can_dec = self.max_players > max(2, len(self.players))
-            can_inc = self.max_players < 4
-            self._draw_button(self.max_minus_box, self.hovered_key == "max_minus" and can_dec, disabled=not can_dec)
-            self._draw_button(self.max_plus_box, self.hovered_key == "max_plus" and can_inc, disabled=not can_inc)
-            self.max_minus_lbl.draw()
-            self.max_val_lbl.text = f"MAX {self.max_players}"
-            self.max_val_lbl.draw()
-            self.max_plus_lbl.draw()
-
-        # Fighter Slot Cards
-        for i in range(4):
-            cx, cy, cw, ch = self.card_boxes[i]
-            locked_slot = i >= self.max_players
-            player = self.players[i] if i < len(self.players) else None
-            is_local = player is not None and player["player_id"] == self.local_pid
-
-            fill = (20, 30, 50, 230) if player else (14, 19, 32, 165)
-            rim = COLOR_GOLD if is_local else (PLAYER_COLORS[i] if player else (62, 76, 102, 130))
-            arcade.draw_rect_filled(arcade.XYWH(cx, cy, cw, ch), fill)
-            arcade.draw_rect_outline(arcade.XYWH(cx, cy, cw, ch), rim, border_width=3 if is_local else 2)
-
-            if locked_slot:
-                self.card_empty_lbls[i].text = "SLOT CLOSED"
-                self.card_empty_lbls[i].draw()
-                continue
-
-            if player is None:
-                self.card_empty_lbls[i].text = "OPEN SLOT"
-                self.card_empty_lbls[i].draw()
-                continue
-
-            pid = player["player_id"]
-            st = self.slot_state.get(pid, {"char_idx": i % len(CHARACTER_ROSTER), "ready": False})
-            spec = CHARACTER_ROSTER[st["char_idx"] % len(CHARACTER_ROSTER)]
-
-            role = " [HOST]" if pid == 0 else (" [YOU]" if is_local else "")
-            self.card_slot_lbls[i].text = f"P{i + 1}{role}"
-            self.card_slot_lbls[i].draw()
-
-            self.card_name_lbls[i].text = player["name"]
-            self.card_name_lbls[i].draw()
-
-            tex = _get_roster_preview_texture(spec.char_id)
-            if tex is not None:
-                arcade.draw_texture_rect(tex, arcade.XYWH(cx, cy + 12.0, 148.0, 148.0))
-            else:
-                arcade.draw_circle_filled(cx, cy + 12.0, 48.0, PLAYER_COLORS[i])
-
-            self.card_char_lbls[i].text = getattr(spec, "display_name", spec.char_id)
-            self.card_char_lbls[i].draw()
-
-            if is_local:
-                self._draw_button(self.prev_char_boxes[i], self.hovered_key == f"prev_{i}")
-                self._draw_button(self.next_char_boxes[i], self.hovered_key == f"next_{i}")
-                self.arrow_l_lbls[i].draw()
-                self.arrow_r_lbls[i].draw()
-
-            is_ready = bool(st.get("ready", False))
-            self.card_ready_lbls[i].text = "READY" if is_ready else "SELECTING..."
-            self.card_ready_lbls[i].color = (110, 238, 148, 255) if is_ready else COLOR_TEXT_DIM
-            self.card_ready_lbls[i].draw()
-
-        # Footer controls
-        self._draw_button(self.leave_box, self.hovered_key == "leave")
-        self.leave_lbl.draw()
-
-        local_ready = bool(self.slot_state.get(self.local_pid, {}).get("ready", False))
-        self._draw_button(self.ready_box, self.hovered_key == "ready", primary=local_ready)
-        self.ready_lbl.text = "READY!" if local_ready else "READY UP"
-        self.ready_lbl.color = (20, 24, 34, 255) if local_ready else COLOR_TEXT
-        self.ready_lbl.draw()
-
-        if self.is_host:
-            can_start = len(self.players) >= 2
-            self._draw_button(self.start_box, self.hovered_key == "start" and can_start, primary=True, disabled=not can_start)
-            self.start_lbl.text = "START MATCH" if can_start else "NEED 2+ PLAYERS"
-            self.start_lbl.color = (20, 24, 34, 255) if can_start else COLOR_TEXT_DIM
-            self.start_lbl.draw()
-
-        if self.notice_msg:
-            self.notice_lbl.text = self.notice_msg
-            self.notice_lbl.draw()
-
+        self.title_lbl.draw()
+        self.count_lbl.draw()
+        self.status_lbl.draw()
+        self.hint_lbl.draw()
         _end_frame(self.window)
 
-    def _hit_test(self, vx: float, vy: float) -> str | None:
-        if _in_box(vx, vy, self.leave_box):
-            return "leave"
-        if _in_box(vx, vy, self.ready_box):
-            return "ready"
-        if self.is_host:
-            if _in_box(vx, vy, self.vis_toggle_box):
-                return "vis_toggle"
-            if _in_box(vx, vy, self.max_minus_box):
-                return "max_minus"
-            if _in_box(vx, vy, self.max_plus_box):
-                return "max_plus"
-            if _in_box(vx, vy, self.start_box):
-                return "start"
-        for i, p in enumerate(self.players[:4]):
-            if p["player_id"] == self.local_pid:
-                if _in_box(vx, vy, self.prev_char_boxes[i]):
-                    return f"prev_{i}"
-                if _in_box(vx, vy, self.next_char_boxes[i]):
-                    return f"next_{i}"
-        return None
-
-    def on_mouse_motion(self, x: float, y: float, dx: float, dy: float):
-        vx, vy = _to_virtual(self.window, x, y)
-        self.hovered_key = self._hit_test(vx, vy)
-
-    def on_mouse_press(self, x: float, y: float, button: int, modifiers: int):
-        if button != arcade.MOUSE_BUTTON_LEFT:
-            return
-        vx, vy = _to_virtual(self.window, x, y)
-        hit = self._hit_test(vx, vy)
-        if hit == "leave":
-            self._leave_room()
-        elif hit == "ready":
-            self._toggle_local_ready()
-        elif hit == "vis_toggle" and self.is_host and self.client:
-            self.is_public = not self.is_public
-            self.client.update_room(is_public=self.is_public)
-        elif hit == "max_minus" and self.is_host and self.client:
-            if self.max_players > max(2, len(self.players)):
-                self.max_players -= 1
-                self.client.update_room(max_players=self.max_players)
-        elif hit == "max_plus" and self.is_host and self.client:
-            if self.max_players < 4:
-                self.max_players += 1
-                self.client.update_room(max_players=self.max_players)
-        elif hit == "start" and self.is_host:
-            self._start_online_match_as_host()
-        elif hit and hit.startswith("prev_"):
-            self._cycle_local_char(-1)
-        elif hit and hit.startswith("next_"):
-            self._cycle_local_char(1)
-
     def on_key_press(self, key: int, modifiers: int):
+        net = getattr(self.window, "net", None)
         if key == arcade.key.ESCAPE:
-            self._leave_room()
-        elif key in (arcade.key.LEFT, arcade.key.A):
-            self._cycle_local_char(-1)
-        elif key in (arcade.key.RIGHT, arcade.key.D):
-            self._cycle_local_char(1)
-        elif key == arcade.key.SPACE:
-            self._toggle_local_ready()
-        elif key == arcade.key.ENTER and self.is_host:
-            self._start_online_match_as_host()
+            self.window.show_view(TitleView())
+            return
+
+        if net is not None and net.is_host:
+            if key in (arcade.key.LEFT, arcade.key.A):
+                net.set_max_players(net.max_players - 1)
+            elif key in (arcade.key.RIGHT, arcade.key.D):
+                net.set_max_players(net.max_players + 1)
+            elif key in (arcade.key.ENTER, arcade.key.SPACE) and net.is_lobby_full:
+                net.send_start_match()
+                self.window.show_view(FightView(num_players=net.max_players))
+
+
+class FightView(arcade.View):
+    def __init__(self, p1_char_id: str = "Xteve", p2_char_id: str = "Xanta", num_players: int = 2):
+        super().__init__()
+        self.num_players = max(2, min(4, num_players))
+        roster_ids = [c.char_id for c in CHARACTER_ROSTER]
+        default_ids = [p1_char_id, p2_char_id, roster_ids[2 % len(roster_ids)], roster_ids[0]]
+        self.char_ids = default_ids[:self.num_players]
+
+        self.stage = HolidayStage(include_platforms=True, snow_count=120)
+        self.effects = EffectSystem()
+        self.world_camera = arcade.Camera2D()
+        self.gui_camera = arcade.Camera2D()
+        self.hud = MatchHUD(num_players=self.num_players)
+        self.player_tags = [
+            arcade.Text(f"P{i + 1}", 0, 0, PLAYER_COLORS[i], 14, anchor_x="center", bold=True)
+            for i in range(self.num_players)
+        ]
+        self.setup()
+
+    @property
+    def p1(self) -> Fighter:
+        return self.fighters[0]
+
+    @property
+    def p2(self) -> Fighter:
+        return self.fighters[1]
+
+    def _sync_camera_viewports(self, virtual_capture: bool = False):
+        if self.window is None:
+            return
+        if virtual_capture:
+            vp = arcade.LBWH(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT)
+        elif hasattr(self.window, "get_active_viewport"):
+            vp = self.window.get_active_viewport()
+        else:
+            fb_w, fb_h = self.window.get_framebuffer_size()
+            vp = getattr(self.window, "viewport_rect", arcade.LBWH(0, 0, fb_w, fb_h))
+
+    def _clear_fighter_inputs(self):
+        for f in self.fighters:
+            f.move_left = False
+            f.move_right = False
+            f.up_held = False
+            f.crouching = False
+            f.jump_pressed = False
+            f.jump_held = False
+            f.attack_pressed = False
+            f.charge_pressed = False
+            f.charge_held = False
+            f.shield_held = False
+
+    def _pack_fighter_inputs(self, f: Fighter) -> dict:
+        return {
+            "ml": f.move_left,
+            "mr": f.move_right,
+            "up": f.up_held,
+            "cr": f.crouching,
+            "jp": f.jump_pressed,
+            "jh": f.jump_held,
+            "ap": f.attack_pressed,
+            "cp": f.charge_pressed,
+            "ch": f.charge_held,
+            "sh": f.shield_held,
+        }
 
     def _apply_remote_inputs(self, f: Fighter, inp: dict):
         if not inp:
@@ -3142,6 +3063,7 @@ class OnlineLobbyView(arcade.View):
 
     def on_draw(self):
         self.clear()
+        _begin_frame(self.window)
         cam_bounds = self._get_camera_world_bounds()
         bloom = get_bloom_renderer(self.window) if getattr(SETTINGS, "bloom_enabled", True) else None
 
@@ -3149,6 +3071,8 @@ class OnlineLobbyView(arcade.View):
             self._sync_camera_viewports(virtual_capture=True)
             with bloom.capture():
                 self._draw_world_pass(cam_bounds)
+            if getattr(self.window, "_capturing_rt", False) and getattr(self.window, "_rt_fbo", None) is not None:
+                self.window._rt_fbo.use()
             self._sync_camera_viewports(virtual_capture=False)
             with self.gui_camera.activate():
                 bloom.render()
@@ -3170,6 +3094,7 @@ class OnlineLobbyView(arcade.View):
                 self.game_over_title, self.game_over_sub,
                 self.match_time, cam_bounds,
             )
+        _end_frame(self.window)
 
     def _draw_player_tags(self, cam_bounds: tuple[float, float, float, float]):
         cam_left, cam_right, cam_bottom, cam_top = cam_bounds
